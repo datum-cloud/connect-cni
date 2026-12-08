@@ -1,0 +1,9 @@
+# The toolchain this repository builds, lints and tests with, so rustfmt and
+# clippy give the same answer locally and in CI. Renovate moves it, together
+# with the Rust image the Dockerfile builds with. Building from source
+# outside this checkout needs at least the `rust-version` in Cargo.toml,
+# which `task msrv` checks.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

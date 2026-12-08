@@ -1,0 +1,134 @@
+# Copyright 2026 Datum Cloud, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Publishes ghcr.io/datum-cloud/connect-cni for linux/amd64 and linux/arm64
+# when a `v` tag matching the package version (such as v0.1.0) is pushed.
+# The tag must point at a commit on main, and NOTICE must match Cargo.lock.
+# The multi-architecture index gets a build provenance attestation, pushed
+# to the registry (check it with `gh attestation verify
+# oci://ghcr.io/datum-cloud/connect-cni:<tag> --repo datum-cloud/connect-cni`).
+name: Release container image
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  # renovate: datasource=github-releases depName=go-task/task
+  TASK_VERSION: '3.55.0'
+
+jobs:
+  verify:
+    name: Verify the release source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the tag matches the package version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the package version $version"
+            exit 1
+          fi
+      # A tag pushed from a branch that never merged must not publish.
+      - name: Verify the tag is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main"
+            exit 1
+          fi
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Read the pinned tool versions
+        id: tools
+        run: echo "list=$(task tools:list)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: ${{ steps.tools.outputs.list }}
+      # The image ships NOTICE; it must match the dependencies it was built
+      # from.
+      - name: Verify NOTICE
+        run: task notice:check
+
+  build:
+    name: Release linux/${{ matrix.arch }}
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and check the image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          ref="$IMAGE:$GITHUB_REF_NAME-$ARCH"
+          docker build -t "$ref" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref")" = "linux/$ARCH"
+          bash scripts/check-image.sh "$ref"
+      - name: Publish the architecture image
+        env:
+          ARCH: ${{ matrix.arch }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_REF_NAME-$ARCH"
+
+  publish:
+    name: Publish the multi-architecture tag
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Publish and check the image index
+        id: index
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          ref="$IMAGE:$GITHUB_REF_NAME"
+          docker buildx imagetools create -t "$ref" "$ref-amd64" "$ref-arm64"
+          docker buildx imagetools inspect --raw "$ref" | jq -e '
+            [.manifests[].platform | select(.os == "linux").architecture] | unique == ["amd64", "arm64"]
+          '
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" == sha256:* ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true

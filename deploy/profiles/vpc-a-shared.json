@@ -1,0 +1,24 @@
+{
+  "name": "vpc-a-shared",
+  "mode": "node",
+  "vpc": "tenant-a/vpc-a",
+  "endpoint": {
+    "authority": "masque.example.net",
+    "transport": "auto"
+  },
+  "connectors": {
+    "poolDir": "/etc/connect-cni/connectors/${NODE_NAME}/vpc-a-shared"
+  },
+  "routes": {
+    "permitted": ["2001:db8:ff::/48"],
+    "excluded": ["fd00:10::/48"],
+    "defaultRoute": false
+  },
+  "authorization": {
+    "namespaces": ["team-a"],
+    "networks": ["vpc-a-shared"]
+  },
+  "localForwarding": "deny",
+  "startupTimeoutSeconds": 20,
+  "maxMembers": 256
+}

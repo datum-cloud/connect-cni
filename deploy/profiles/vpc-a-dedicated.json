@@ -1,0 +1,21 @@
+{
+  "name": "vpc-a-dedicated",
+  "mode": "attachment",
+  "vpc": "tenant-a/vpc-a",
+  "endpoint": {
+    "authority": "masque.example.net",
+    "transport": "auto"
+  },
+  "connectors": {
+    "poolDir": "/etc/connect-cni/connectors/${NODE_NAME}/vpc-a-dedicated"
+  },
+  "routes": {
+    "permitted": ["2001:db8:ff::/48"],
+    "defaultRoute": false
+  },
+  "authorization": {
+    "namespaces": ["team-a"],
+    "networks": ["vpc-a-dedicated"]
+  },
+  "startupTimeoutSeconds": 20
+}

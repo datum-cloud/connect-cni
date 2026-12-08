@@ -1,0 +1,160 @@
+# Copyright 2026 Datum Cloud, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# connect-cnid on every node that should offer Galactic VPC attachments.
+#
+# Privileges: connect-cnid creates TUN devices, veths, routes and policy
+# rules inside pod namespaces it receives as descriptors, and creates
+# routing namespaces for node-shared tunnels, so it runs privileged in the
+# host network namespace. It does not need the host PID namespace: the
+# plugin opens CNI_NETNS and passes the descriptor over the socket. It
+# must be privileged, not just granted NET_ADMIN and SYS_ADMIN, because
+# Kubernetes allows Bidirectional mount propagation (on the state volume)
+# only in privileged containers.
+#
+# The images carry no tag here; deploy/kustomization.yaml pins the release.
+# Apply this tree with `kubectl apply -k deploy`, not this file alone.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: connect-cnid
+  namespace: connect-cni
+  labels:
+    app.kubernetes.io/name: connect-cnid
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: connect-cnid
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: connect-cnid
+    spec:
+      hostNetwork: true
+      automountServiceAccountToken: false
+      dnsPolicy: ClusterFirstWithHostNet
+      priorityClassName: system-node-critical
+      # Restrict to the nodes that hold connectors.
+      nodeSelector:
+        connect-cni.datum.net/enabled: "true"
+      tolerations:
+        - operator: Exists
+      # Long enough for the daemon to stop its clients cleanly. Attachments
+      # and tunnels stay in the journal and are restarted by the next pod.
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: install-cni
+          image: ghcr.io/datum-cloud/connect-cni
+          command: ["/usr/local/bin/connect-cnid", "install-cni", "/host/opt/cni/bin"]
+          # Writes the plugin to the host's CNI directory as root; nothing
+          # else.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: cni-bin
+              mountPath: /host/opt/cni/bin
+      containers:
+        - name: connect-cnid
+          image: ghcr.io/datum-cloud/connect-cni
+          args:
+            - --state-dir=/var/lib/connect-cni
+            - --profile-dir=/etc/connect-cni/profiles
+            - --socket=/run/connect-cni/connect-cnid.sock
+            - --reconcile-seconds=30
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            privileged: true
+          # Startup includes journal recovery. A slow provider can delay it.
+          startupProbe:
+            exec:
+              command: ["connect-cni", "ping"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 90
+          readinessProbe:
+            exec:
+              command: ["connect-cni", "ready"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["connect-cni", "ping"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/connect-cni
+              # The daemon bind-mounts routing namespaces under
+              # state/netns; they must stay visible to the host and survive
+              # a daemon restart.
+              mountPropagation: Bidirectional
+            - name: run
+              mountPath: /run/connect-cni
+            - name: sandbox-netns
+              mountPath: /run/netns
+              readOnly: true
+              mountPropagation: HostToContainer
+            - name: profiles
+              mountPath: /etc/connect-cni/profiles
+              readOnly: true
+            - name: connectors
+              mountPath: /etc/connect-cni/connectors
+              readOnly: true
+            - name: dev-net-tun
+              mountPath: /dev/net/tun
+      volumes:
+        - name: cni-bin
+          hostPath:
+            path: /opt/cni/bin
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: /var/lib/connect-cni
+            type: DirectoryOrCreate
+        - name: run
+          hostPath:
+            path: /run/connect-cni
+            type: DirectoryOrCreate
+        # Runtime-owned mounts are consulted by recovery and by the reaper.
+        - name: sandbox-netns
+          hostPath:
+            path: /run/netns
+            type: Directory
+        - name: profiles
+          configMap:
+            name: connect-cni-profiles
+        # Connector grants. Each node holds only its own grants, in
+        # <node>/<profile>/<connector>.json, provisioned out of band, root-
+        # only (see docs/operations.md, "Credential provisioning"). A Secret
+        # can replace this, at the cost of every node seeing every node's
+        # grants. Created empty (0755) when missing, so the daemon starts and
+        # ADD reports an empty pool; create it 0700 beforehand.
+        - name: connectors
+          hostPath:
+            path: /etc/connect-cni/connectors
+            type: DirectoryOrCreate
+        - name: dev-net-tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice

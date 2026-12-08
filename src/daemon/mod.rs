@@ -1,0 +1,876 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! The node daemon, `connect-cnid`.
+//!
+//! It owns everything that outlives one CNI invocation: profiles, connector
+//! leases, SDK clients, the attachment journal and the routing namespaces of
+//! shared tunnels. Operations on one attachment are serialized by an
+//! attachment lock, and changes to one shared tunnel's membership by a
+//! tunnel lock, always taken in that order.
+
+mod dedicated;
+mod monitor;
+mod podnet;
+mod recovery;
+mod shared;
+
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::OwnedMutexGuard;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use crate::cni::{self, CniError, CniResult, Code, Command};
+use crate::ipc::{self, Op, Request, Response};
+use crate::journal::{AttachmentRecord, Health, Phase, Store, attachment_key, now};
+use crate::netns::{self, Netns, NsId};
+use crate::profile::{Mode, ProfileSet};
+use crate::tunnel::{EndpointResolver, Sdk};
+
+/// How the daemon is set up.
+#[derive(Clone)]
+pub struct DaemonConfig {
+    /// The state directory: journal, leases, routing namespaces.
+    pub state_dir: PathBuf,
+    /// The profile directory.
+    pub profile_dir: PathBuf,
+    /// The socket the plugin connects to.
+    pub socket: PathBuf,
+    /// This node's name, for pool directories and fencing.
+    pub node: String,
+    /// How often each tunnel's assignment is compared with the committed
+    /// results, besides on every event.
+    pub reconcile_interval: Duration,
+    /// Tests only: per-connector endpoint overrides.
+    pub endpoint_override: Option<EndpointResolver>,
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("state_dir", &self.state_dir)
+            .field("profile_dir", &self.profile_dir)
+            .field("socket", &self.socket)
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A running SDK client and the task that watches it.
+pub(crate) struct Running {
+    pub(crate) sdk: Sdk,
+    pub(crate) monitor: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    pub(crate) async fn stop(self) {
+        if let Some(m) = self.monitor {
+            m.abort();
+        }
+        self.sdk.stop().await;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Live {
+    pub(crate) attachments: HashMap<String, Running>,
+    pub(crate) tunnels: HashMap<String, Running>,
+}
+
+#[derive(Default)]
+struct Locks(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
+
+impl Locks {
+    async fn lock(&self, key: &str) -> OwnedMutexGuard<()> {
+        let m = {
+            let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            // Drop locks nobody holds or waits for.
+            map.retain(|_, m| Arc::strong_count(m) > 1);
+            map.entry(key.to_owned()).or_default().clone()
+        };
+        m.lock_owned().await
+    }
+}
+
+pub(crate) struct Inner {
+    pub(crate) cfg: DaemonConfig,
+    pub(crate) store: Store,
+    attach_locks: Locks,
+    tunnel_locks: Locks,
+    pub(crate) live: Mutex<Live>,
+}
+
+impl Inner {
+    pub(crate) fn live(&self) -> std::sync::MutexGuard<'_, Live> {
+        self.live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) async fn lock_attachment(&self, key: &str) -> OwnedMutexGuard<()> {
+        self.attach_locks.lock(key).await
+    }
+
+    pub(crate) async fn lock_tunnel(&self, key: &str) -> OwnedMutexGuard<()> {
+        self.tunnel_locks.lock(key).await
+    }
+
+    pub(crate) fn profiles(&self) -> Result<ProfileSet, CniError> {
+        ProfileSet::load(&self.cfg.profile_dir, &self.cfg.node).map_err(|e| {
+            CniError::new(Code::NotAvailable, "profile directory is unreadable").with_details(e)
+        })
+    }
+
+    pub(crate) fn put(&self, rec: &AttachmentRecord) -> Result<(), CniError> {
+        self.store
+            .put_attachment(rec)
+            .map_err(|e| internal("write the journal", e))
+    }
+}
+
+/// A journal or kernel failure.
+pub(crate) fn internal(what: &str, e: impl std::fmt::Display) -> CniError {
+    CniError::new(Code::Internal, what.to_owned()).with_details(e)
+}
+
+/// The daemon.
+#[derive(Clone)]
+pub struct Daemon {
+    inner: Arc<Inner>,
+}
+
+impl Daemon {
+    /// A daemon with `cfg`. Opens the state directory.
+    pub fn new(cfg: DaemonConfig) -> io::Result<Daemon> {
+        let store = Store::open(&cfg.state_dir)?;
+        Ok(Daemon {
+            inner: Arc::new(Inner {
+                cfg,
+                store,
+                attach_locks: Locks::default(),
+                tunnel_locks: Locks::default(),
+                live: Mutex::new(Live::default()),
+            }),
+        })
+    }
+
+    /// Reconciles the journal with the kernel after a start: finishes or
+    /// reverses interrupted operations and restarts committed tunnels.
+    pub async fn recover(&self) -> io::Result<()> {
+        recovery::recover(&self.inner).await
+    }
+
+    /// Binds the socket, readable by the daemon's user only.
+    pub fn bind(&self) -> io::Result<UnixListener> {
+        use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+        let path = &self.inner.cfg.socket;
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(dir)?;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path)?,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "socket path is occupied by a non-socket file",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let l = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(l)
+    }
+
+    /// Serves connections until `shutdown` completes, then stops every SDK
+    /// client. Attachments and their kernel state stay: a restarted daemon
+    /// picks them up again.
+    pub async fn serve(
+        &self,
+        listener: UnixListener,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) {
+        tokio::pin!(shutdown);
+        let reaper = {
+            let inner = self.inner.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(inner.cfg.reconcile_interval);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    reap(&inner).await;
+                }
+            })
+        };
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                conn = listener.accept() => match conn {
+                    Ok((stream, _)) => {
+                        let d = self.clone();
+                        tokio::spawn(async move { d.connection(stream).await });
+                    }
+                    Err(e) => warn!(error = %e, "accept failed"),
+                },
+            }
+        }
+        // Wait for any reap in progress to reach a lock-free point: aborting
+        // only lands at an await, and every journal step is atomic.
+        reaper.abort();
+        let _ = reaper.await;
+        self.stop_clients().await;
+    }
+
+    /// Stops every SDK client without changing any attachment.
+    pub async fn stop_clients(&self) {
+        let running: Vec<Running> = {
+            let mut live = self.inner.live();
+            let a: Vec<Running> = live.attachments.drain().map(|(_, r)| r).collect();
+            let t: Vec<Running> = live.tunnels.drain().map(|(_, r)| r).collect();
+            a.into_iter().chain(t).collect()
+        };
+        for r in running {
+            r.stop().await;
+        }
+    }
+
+    async fn connection(&self, mut stream: UnixStream) {
+        let allowed = match stream.peer_cred() {
+            Ok(c) => c.uid() == 0 || c.uid() == nix::unistd::geteuid().as_raw(),
+            Err(_) => false,
+        };
+        if !allowed {
+            warn!("refusing a connection from another user");
+            let _ = ipc::write_response(
+                &mut stream,
+                &Response::Error {
+                    error: CniError::new(Code::Unauthorized, "caller is not root"),
+                },
+            )
+            .await;
+            return;
+        }
+        let read =
+            tokio::time::timeout(Duration::from_secs(10), ipc::read_request(&mut stream)).await;
+        let (req, fd) = match read {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                warn!(error = %e, "bad request");
+                return;
+            }
+            Err(_) => {
+                warn!("request not received in time");
+                return;
+            }
+        };
+        let resp = self.handle(req, fd).await;
+        // The result is committed before this write: a caller that went away
+        // gets it again on a retried ADD.
+        if let Err(e) = ipc::write_response(&mut stream, &resp).await {
+            warn!(error = %e, "caller went away before the answer");
+        }
+    }
+
+    /// Handles one request.
+    pub async fn handle(&self, req: Request, fd: Option<OwnedFd>) -> Response {
+        let r = match req.op {
+            Op::Inspect => Ok(Some(self.inspect())),
+            Op::Ping => Ok(None),
+            Op::Ready => self.ready().map(|()| None),
+            Op::Cni(cmd) => self.cni(cmd, &req, fd).await,
+        };
+        match r {
+            Ok(output) => Response::Ok { output },
+            Err(error) => {
+                info!(op = ?req.op, container = %req.container_id, error = %error, "request failed");
+                Response::Error { error }
+            }
+        }
+    }
+
+    async fn cni(
+        &self,
+        cmd: Command,
+        req: &Request,
+        fd: Option<OwnedFd>,
+    ) -> Result<Option<Value>, CniError> {
+        let version = if req.cni_version.is_empty() {
+            cni::CNI_VERSION
+        } else {
+            &req.cni_version
+        };
+        match cmd {
+            Command::Add => self.add(req, fd).await.map(|r| {
+                Some(serde_json::to_value(r.with_version(version)).unwrap_or(Value::Null))
+            }),
+            Command::Del => self.del(req, fd).await.map(|()| None),
+            Command::Check => self.check(req, fd).await.map(|()| None),
+            Command::Status => self.status(req).await.map(|()| None),
+            Command::Gc => self.gc(req).await.map(|()| None),
+            Command::Version => Ok(Some(cni::version_json())),
+        }
+    }
+
+    fn identity(req: &Request) -> Result<String, CniError> {
+        if req.container_id.is_empty() {
+            return Err(CniError::new(
+                Code::InvalidEnvironment,
+                "CNI_CONTAINERID is required",
+            ));
+        }
+        if !cni::valid_ifname(&req.ifname) {
+            return Err(CniError::new(
+                Code::InvalidEnvironment,
+                format!("CNI_IFNAME {:?} is not a valid interface name", req.ifname),
+            ));
+        }
+        if req.network.is_empty() {
+            return Err(CniError::new(
+                Code::InvalidConfig,
+                "network name is required",
+            ));
+        }
+        Ok(attachment_key(&req.network, &req.container_id, &req.ifname))
+    }
+
+    fn startup_deadline(req: &Request, profile_timeout: Duration) -> Duration {
+        if req.timeout_ms == 0 {
+            return profile_timeout;
+        }
+        // Leave the plugin time to receive the answer.
+        let budget = Duration::from_millis(req.timeout_ms).saturating_sub(Duration::from_secs(2));
+        profile_timeout.min(budget).max(Duration::from_secs(1))
+    }
+
+    async fn add(&self, req: &Request, fd: Option<OwnedFd>) -> Result<CniResult, CniError> {
+        let key = Self::identity(req)?;
+        let fd = fd.ok_or_else(|| {
+            CniError::new(
+                Code::InvalidEnvironment,
+                "ADD needs the sandbox namespace (CNI_NETNS)",
+            )
+        })?;
+        let ns = Netns::from_fd(fd).map_err(|e| {
+            CniError::new(
+                Code::InvalidEnvironment,
+                "CNI_NETNS is not a network namespace",
+            )
+            .with_details(e)
+        })?;
+        let ns_id = ns.id().map_err(|e| internal("identify the sandbox", e))?;
+        // Recovery and garbage collection must be able to reopen this path
+        // from the daemon's mount namespace after the request descriptor closes.
+        match netns::reopen(&req.netns, ns_id) {
+            Ok(Some(_)) => {}
+            other => {
+                let detail = match other {
+                    Err(e) => format!("{}: {e}", req.netns),
+                    _ => format!("{} does not resolve to the supplied namespace", req.netns),
+                };
+                return Err(CniError::new(
+                    Code::InvalidEnvironment,
+                    "the daemon cannot reopen CNI_NETNS",
+                )
+                .with_details(detail));
+            }
+        }
+        let inner = &self.inner;
+        let _guard = inner.lock_attachment(&key).await;
+
+        if let Some(mut old) = inner
+            .store
+            .attachment(&key)
+            .map_err(|e| internal("read the journal", e))?
+        {
+            if old.phase == Phase::Committed && old.netns_id == ns_id {
+                // A retry after a lost answer: the same sandbox gets the same
+                // result.
+                if let Some(r) = &old.result {
+                    info!(key, "returning the committed result again");
+                    return Ok(r.clone());
+                }
+            }
+            // An interrupted ADD or DEL, or a record for a sandbox that is
+            // gone: reverse it first.
+            info!(key, phase = ?old.phase, "reversing an earlier attempt");
+            teardown(inner, &mut old, None).await?;
+            inner
+                .store
+                .remove_attachment(&key)
+                .map_err(|e| internal("write the journal", e))?;
+        }
+
+        let profile_name = req
+            .profile
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                CniError::new(
+                    Code::InvalidConfig,
+                    "network configuration names no profile",
+                )
+            })?;
+        let profiles = inner.profiles()?;
+        let profile = profiles.get(profile_name)?.clone();
+        profile.authorize(&req.network, &req.args)?;
+
+        let mut rec = AttachmentRecord {
+            key: key.clone(),
+            network: req.network.clone(),
+            container_id: req.container_id.clone(),
+            ifname: req.ifname.clone(),
+            phase: Phase::Adding,
+            netns_path: req.netns.clone(),
+            netns_id: ns_id,
+            revision: profile.revision(),
+            mode: profile.mode,
+            profile: profile.clone(),
+            connector: None,
+            tunnel: None,
+            address: None,
+            routes: vec![],
+            resources: vec![],
+            result: None,
+            health: Health::default(),
+            created: now(),
+        };
+        inner.put(&rec)?;
+        let deadline = Self::startup_deadline(req, profile.startup_timeout());
+        let added = match profile.mode {
+            Mode::Attachment => dedicated::add(inner, &mut rec, &ns, deadline).await,
+            Mode::Node => shared::add(inner, &mut rec, &ns, deadline).await,
+        };
+        let result = match added {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(key, error = %e, "ADD failed; reversing");
+                if let Err(te) = teardown(inner, &mut rec, Some(&ns)).await {
+                    warn!(key, error = %te, "reversing a failed ADD failed; the journal keeps it for retry");
+                    return Err(e);
+                }
+                let _ = inner.store.remove_attachment(&key);
+                return Err(e);
+            }
+        };
+        rec.result = Some(result.clone());
+        rec.phase = Phase::Committed;
+        inner.put(&rec)?;
+        info!(key, profile = %profile.name, mode = %profile.mode, address = ?rec.address, "attachment committed");
+        Ok(result)
+    }
+
+    async fn del(&self, req: &Request, fd: Option<OwnedFd>) -> Result<(), CniError> {
+        let key = Self::identity(req)?;
+        let inner = &self.inner;
+        let _guard = inner.lock_attachment(&key).await;
+        delete_locked(inner, &key, fd).await
+    }
+
+    async fn check(&self, req: &Request, fd: Option<OwnedFd>) -> Result<(), CniError> {
+        let key = Self::identity(req)?;
+        let inner = &self.inner;
+        let _guard = inner.lock_attachment(&key).await;
+        let rec = inner
+            .store
+            .attachment(&key)
+            .map_err(|e| internal("read the journal", e))?
+            .filter(|r| r.phase == Phase::Committed)
+            .ok_or_else(|| CniError::new(Code::UnknownContainer, "no committed attachment"))?;
+        let result = rec
+            .result
+            .as_ref()
+            .ok_or_else(|| CniError::new(Code::Internal, "committed attachment has no result"))?;
+        if let Some(prev) = &req.prev_result
+            && !result.matches(prev)
+        {
+            return Err(CniError::new(
+                Code::Degraded,
+                "the runtime's result differs from the committed result",
+            ));
+        }
+        if let Some(why) = &rec.health.needs_recreate {
+            return Err(
+                CniError::new(Code::Degraded, "attachment must be recreated").with_details(why),
+            );
+        }
+        let ns = match fd {
+            Some(fd) => Netns::from_fd(fd).ok(),
+            None => netns::reopen(&rec.netns_path, rec.netns_id).ok().flatten(),
+        };
+        let ns =
+            ns.ok_or_else(|| CniError::new(Code::UnknownContainer, "sandbox namespace is gone"))?;
+        if ns.id().ok() != Some(rec.netns_id) {
+            return Err(CniError::new(
+                Code::UnknownContainer,
+                "sandbox namespace is not the one attached",
+            ));
+        }
+        match rec.mode {
+            Mode::Attachment => dedicated::check(inner, &rec, &ns).await,
+            Mode::Node => shared::check(inner, &rec, &ns).await,
+        }
+    }
+
+    fn check_state_writable(&self) -> Result<(), CniError> {
+        self.inner.store.writable().map_err(|e| {
+            CniError::new(Code::NotAvailable, "state directory is not writable").with_details(e)
+        })
+    }
+
+    fn ready(&self) -> Result<(), CniError> {
+        self.check_state_writable()?;
+        let set = self.inner.profiles()?;
+        if set.profiles.is_empty() {
+            return Err(CniError::new(
+                Code::NotAvailable,
+                "no valid profile on this node",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn status(&self, req: &Request) -> Result<(), CniError> {
+        self.check_state_writable()?;
+        let unavailable = |details: &dyn std::fmt::Display| {
+            CniError::new(
+                Code::NotAvailable,
+                "the requested network cannot accept attachments",
+            )
+            .with_details(details)
+        };
+        let name = req
+            .profile
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| unavailable(&"no profile was specified"))?;
+        let profiles = self.inner.profiles()?;
+        let profile = profiles.get(name).map_err(|e| unavailable(&e))?;
+        let networks = &profile.authorization.networks;
+        if !networks.is_empty() && !networks.contains(&req.network) {
+            return Err(unavailable(&"the profile does not allow this network"));
+        }
+        let capacity = match profile.mode {
+            Mode::Attachment => crate::pool::Pool::new(
+                profile,
+                &self.inner.cfg.node,
+                &self.inner.store.leases_dir(),
+            )
+            .has_capacity(),
+            Mode::Node => shared::has_capacity(&self.inner, profile).await,
+        }
+        .map_err(|e| unavailable(&e))?;
+        if !capacity {
+            return Err(unavailable(&"no connector or shared address is available"));
+        }
+        Ok(())
+    }
+
+    async fn gc(&self, req: &Request) -> Result<(), CniError> {
+        if req.network.is_empty() {
+            return Err(CniError::new(
+                Code::InvalidConfig,
+                "network name is required",
+            ));
+        }
+        let attachments = req.valid_attachments.as_ref().ok_or_else(|| {
+            CniError::new(Code::InvalidConfig, "GC requires cni.dev/valid-attachments")
+        })?;
+        let valid: BTreeSet<_> = attachments
+            .iter()
+            .map(|v| (v.container_id.clone(), v.ifname.clone()))
+            .collect();
+        let records = self
+            .inner
+            .store
+            .attachments()
+            .map_err(|e| internal("read the journal", e))?;
+        let mut first_err = None;
+        for r in records {
+            if r.network != req.network
+                || valid.contains(&(r.container_id.clone(), r.ifname.clone()))
+            {
+                continue;
+            }
+            info!(key = %r.key, container = %r.container_id, "collecting a stale attachment");
+            let _guard = self.inner.lock_attachment(&r.key).await;
+            if let Err(e) = delete_locked(&self.inner, &r.key, None).await {
+                warn!(key = %r.key, error = %e, "collecting failed");
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Deletes committed attachments whose sandbox namespace is gone: its
+    /// path no longer exists, or now holds another namespace. A runtime that
+    /// deleted a pod without DEL, and has no CNI GC, would otherwise leak the
+    /// attachment's connector or shared-tunnel membership. A later DEL finds
+    /// no record and succeeds. A namespace that can't be checked, for any
+    /// other reason, is left alone.
+    pub async fn reap(&self) {
+        reap(&self.inner).await;
+    }
+
+    /// Every attachment and tunnel, with the SDK's live state, and never a
+    /// credential.
+    pub fn inspect(&self) -> Value {
+        let inner = &self.inner;
+        let live = inner.live();
+        let attachments: Vec<Value> = inner
+            .store
+            .attachments()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                let run = live.attachments.get(&r.key);
+                let sdk = run.map(|x| x.sdk.client().state().to_string());
+                let stats = run.map(|x| {
+                    let s = x.sdk.client().stats();
+                    json!({"packetsOut": s.packets_out, "packetsIn": s.packets_in, "dropped": s.dropped, "reconnects": s.reconnects})
+                });
+                json!({
+                    "key": r.key,
+                    "network": r.network,
+                    "containerID": r.container_id,
+                    "ifname": r.ifname,
+                    "phase": r.phase,
+                    "profile": r.profile.name,
+                    "revision": r.revision,
+                    "mode": r.mode,
+                    "connector": r.connector,
+                    "tunnel": r.tunnel,
+                    "address": r.address,
+                    "routes": r.routes,
+                    "sdkState": sdk,
+                    "stats": stats,
+                    "health": r.health,
+                })
+            })
+            .collect();
+        let tunnels: Vec<Value> = inner
+            .store
+            .tunnels()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| {
+                let run = live.tunnels.get(&t.key);
+                json!({
+                    "key": t.key,
+                    "phase": t.phase,
+                    "profile": t.profile.name,
+                    "revision": t.revision,
+                    "connector": t.connector,
+                    "prefix": t.prefix,
+                    "clientAddress": t.client_address,
+                    "routes": t.routes,
+                    "members": t.members,
+                    "withdrawn": t.withdrawn,
+                    "needsRecreate": t.needs_recreate,
+                    "sdkState": run.map(|x| x.sdk.client().state().to_string()),
+                    "stats": run.map(|x| {
+                        let s = x.sdk.client().stats();
+                        json!({"packetsOut": s.packets_out, "packetsIn": s.packets_in, "dropped": s.dropped, "reconnects": s.reconnects})
+                    }),
+                })
+            })
+            .collect();
+        json!({"node": inner.cfg.node, "attachments": attachments, "tunnels": tunnels})
+    }
+}
+
+/// Deletes the attachment `key`, holding its lock. A missing record is a
+/// finished delete.
+async fn delete_locked(inner: &Arc<Inner>, key: &str, fd: Option<OwnedFd>) -> Result<(), CniError> {
+    let Some(mut rec) = inner
+        .store
+        .attachment(key)
+        .map_err(|e| internal("read the journal", e))?
+    else {
+        return Ok(());
+    };
+    rec.phase = Phase::Deleting;
+    inner.put(&rec)?;
+    let ns = fd.and_then(|fd| Netns::from_fd(fd).ok());
+    teardown(inner, &mut rec, ns.as_ref()).await?;
+    inner
+        .store
+        .remove_attachment(key)
+        .map_err(|e| internal("write the journal", e))?;
+    info!(key, "attachment deleted");
+    Ok(())
+}
+
+pub(crate) async fn reap(inner: &Arc<Inner>) {
+    let records = match inner.store.attachments() {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(error = %e, "cannot read the journal; nothing reaped");
+            return;
+        }
+    };
+    for r in records.into_iter().filter(|r| r.phase == Phase::Committed) {
+        if !matches!(netns::reopen(&r.netns_path, r.netns_id), Ok(None)) {
+            continue;
+        }
+        let _guard = inner.lock_attachment(&r.key).await;
+        // Recheck under the lock: a DEL or a replacing ADD may have run.
+        match inner.store.attachment(&r.key) {
+            Ok(Some(cur))
+                if cur.phase == Phase::Committed
+                    && cur.netns_id == r.netns_id
+                    && matches!(netns::reopen(&cur.netns_path, cur.netns_id), Ok(None)) => {}
+            _ => continue,
+        }
+        info!(key = %r.key, container = %r.container_id, "sandbox is gone; deleting its attachment");
+        if let Err(e) = delete_locked(inner, &r.key, None).await {
+            warn!(key = %r.key, error = %e, "reaping failed; will retry");
+        }
+    }
+}
+
+/// The sandbox namespace of `rec`, if it still exists: `given` when it is
+/// the recorded namespace, otherwise the recorded path, verified.
+pub(crate) fn sandbox(rec: &AttachmentRecord, given: Option<&Netns>) -> Option<Netns> {
+    if let Some(ns) = given
+        && ns.id().ok() == Some(rec.netns_id)
+    {
+        return ns.try_clone().ok();
+    }
+    match netns::reopen(&rec.netns_path, rec.netns_id) {
+        Ok(ns) => ns,
+        Err(e) => {
+            warn!(key = %rec.key, error = %e, "cannot reopen the sandbox; treating it as gone");
+            None
+        }
+    }
+}
+
+/// Removes everything `rec` owns, in reverse order of creation: SDK client
+/// or tunnel membership, kernel resources, then the connector lease. Each
+/// step updates the record, so an interrupted teardown resumes where it
+/// stopped.
+pub(crate) async fn teardown(
+    inner: &Arc<Inner>,
+    rec: &mut AttachmentRecord,
+    given: Option<&Netns>,
+) -> Result<(), CniError> {
+    let ns = sandbox(rec, given);
+    match rec.mode {
+        Mode::Attachment => dedicated::teardown(inner, rec, ns.as_ref()).await,
+        Mode::Node => shared::teardown(inner, rec, ns.as_ref()).await,
+    }
+}
+
+/// The identity a test can compare with a namespace.
+pub fn ns_identity(path: &str) -> io::Result<NsId> {
+    Netns::open(path)?.id()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn daemon(path: &std::path::Path) -> Daemon {
+        Daemon::new(DaemonConfig {
+            state_dir: path.join("state"),
+            profile_dir: path.join("profiles"),
+            socket: path.join("run/connect-cnid.sock"),
+            node: "test".into(),
+            reconcile_interval: Duration::from_secs(30),
+            endpoint_override: None,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn binding_preserves_the_existing_parent_and_non_socket_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        let socket = &daemon.inner.cfg.socket;
+        let parent = socket.parent().unwrap();
+        std::fs::create_dir(parent).unwrap();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(socket, "existing file").unwrap();
+        assert_eq!(
+            daemon.bind().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_to_string(socket).unwrap(), "existing file");
+
+        std::fs::remove_file(socket).unwrap();
+        let listener = daemon.bind().unwrap();
+        assert_eq!(
+            std::fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(socket).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_leases_when_either_inventory_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        let store = &daemon.inner.store;
+        let pool = store.leases_dir().join("test");
+        std::fs::create_dir(&pool).unwrap();
+        let lease = pool.join("connector");
+        std::fs::write(&lease, "incomplete lease").unwrap();
+        let namespace = store.netns_dir().join("test");
+        std::fs::write(&namespace, "").unwrap();
+
+        for inventory in ["attachments", "tunnels"] {
+            let record = store.root().join(inventory).join("invalid.json");
+            std::fs::write(&record, "{").unwrap();
+            assert_eq!(
+                daemon.recover().await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(lease.is_file());
+            assert!(namespace.is_file());
+            std::fs::remove_file(record).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn add_refuses_a_namespace_invisible_to_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        let fd = std::fs::File::open("/proc/thread-self/ns/net").unwrap();
+        let req = Request {
+            op: Op::Cni(Command::Add),
+            cni_version: cni::CNI_VERSION.into(),
+            network: "test".into(),
+            profile: Some("test".into()),
+            container_id: "test".into(),
+            ifname: "net1".into(),
+            netns: dir.path().join("hidden").to_string_lossy().into_owned(),
+            args: Default::default(),
+            prev_result: None,
+            valid_attachments: None,
+            timeout_ms: 0,
+        };
+        match daemon.handle(req, Some(fd.into())).await {
+            Response::Error { error } => assert_eq!(error.code, Code::InvalidEnvironment),
+            response => panic!("expected an invalid namespace path, got {response:?}"),
+        }
+        assert!(daemon.inner.store.attachments().unwrap().is_empty());
+    }
+}

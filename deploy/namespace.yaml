@@ -1,0 +1,10 @@
+# Copyright 2026 Datum Cloud, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: connect-cni
+  labels:
+    # connect-cnid runs privileged on the host network.
+    pod-security.kubernetes.io/enforce: privileged

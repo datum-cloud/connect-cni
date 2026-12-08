@@ -1,0 +1,48 @@
+# Secrets and local configuration. Never commit credentials: connector
+# grants are JSON files holding a credential.
+.env
+.env.*
+!.env.example
+grant*.json
+*.grant.json
+*.crt
+*.pem
+*.key
+*.p12
+*.pfx
+*.token
+credentials/
+secrets/
+/connectors/
+
+# Rust build output. Cargo.lock stays committed: this repository ships
+# binaries.
+target/
+*.rs.bk
+
+# Coverage
+*.profraw
+*.profdata
+lcov.info
+
+# Tooling caches
+/.task/
+/.cache/
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.code-workspace
+*.swp
+*.swo
+*~
+
+# Operating systems
+.DS_Store
+Thumbs.db
+
+# Agent and scratch files
+.claude/settings.local.json
+.claude/worktrees/
+/tmp/
+*.log

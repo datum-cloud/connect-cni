@@ -1,0 +1,154 @@
+# Copyright 2026 Datum Cloud, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+version: "3"
+
+vars:
+  IMAGE: '{{.IMAGE | default "ghcr.io/datum-cloud/connect-cni:dev"}}'
+
+  # Tools the tasks call. `task tools` installs these versions, and CI
+  # installs the same ones from `task tools:list`.
+  # renovate: datasource=crate depName=cargo-deny
+  CARGO_DENY_VERSION: '0.22.2'
+  # renovate: datasource=crate depName=cargo-audit
+  CARGO_AUDIT_VERSION: '0.23.0'
+  # renovate: datasource=crate depName=cargo-about
+  CARGO_ABOUT_VERSION: '0.9.3'
+
+tasks:
+  default:
+    silent: true
+    cmds: [task --list]
+
+  ##
+  ## Development
+  ##
+  build:
+    desc: Build both binaries in release mode
+    cmds: [cargo build --release --locked --bins]
+
+  fmt:
+    desc: Format code
+    cmds: [cargo fmt --all]
+
+  fmt:check:
+    desc: Check formatting
+    cmds: [cargo fmt --all --check]
+
+  lint:
+    desc: Run clippy, warnings as errors
+    cmds: [cargo clippy --locked --all-targets -- -D warnings]
+
+  tools:
+    desc: Install the pinned versions of the tools the tasks call
+    cmds:
+      - cargo install --locked cargo-deny@{{.CARGO_DENY_VERSION}} cargo-audit@{{.CARGO_AUDIT_VERSION}}
+      - cargo install --locked --features cli cargo-about@{{.CARGO_ABOUT_VERSION}}
+
+  tools:list:
+    desc: Print the pinned tools as name@version, comma-separated
+    silent: true
+    cmds:
+      - echo "cargo-deny@{{.CARGO_DENY_VERSION}},cargo-audit@{{.CARGO_AUDIT_VERSION}},cargo-about@{{.CARGO_ABOUT_VERSION}}"
+
+  ##
+  ## Tests
+  ##
+  test:
+    desc: Run unit tests (namespace tests skip themselves here; see test:ns)
+    cmds: [cargo test --locked]
+
+  test:ns:
+    desc: >-
+      Run the namespace integration tests, each binary in a fresh user,
+      network and mount namespace. Needs unprivileged user namespaces, jq
+      and unshare
+    platforms: [linux]
+    cmds:
+      - scripts/ns-test.sh {{.CLI_ARGS}}
+
+  test:live:
+    desc: >-
+      Run the live traffic test against a real provider (set the
+      CONNECT_CNI_LIVE_* variables tests/live.rs lists). Needs pasta, jq and
+      unshare
+    platforms: [linux]
+    cmds:
+      - scripts/live-test.sh {{.CLI_ARGS}}
+
+  test:kubernetes:
+    desc: Run the rollout smoke test against a disposable Kubernetes context
+    cmds:
+      - bash scripts/kubernetes-smoke.sh {{.CLI_ARGS}}
+
+  msrv:
+    desc: Check the minimum Rust version
+    vars:
+      # The one copy of the version is rust-version in Cargo.toml.
+      MSRV:
+        sh: sed -n 's/^rust-version *= *"\(.*\)".*/\1/p' Cargo.toml
+    preconditions:
+      - sh: test -n "{{.MSRV}}"
+        msg: No rust-version in Cargo.toml
+    cmds:
+      - rustup toolchain install {{.MSRV}} --profile minimal --no-self-update
+      - cargo +{{.MSRV}} check --locked --all-targets
+
+  ##
+  ## Supply chain
+  ##
+  deny:
+    desc: Run cargo deny
+    cmds: [cargo deny --locked check]
+
+  audit:
+    desc: Run cargo audit
+    cmds: [cargo audit]
+
+  notice:
+    desc: Regenerate NOTICE
+    cmds:
+      - cargo about generate --locked -c tools/notice/about.toml tools/notice/about.hbs -o "{{.NOTICE_OUT | default "NOTICE"}}"
+
+  notice:check:
+    desc: Check NOTICE is current
+    cmds:
+      - |
+        tmp=$(mktemp)
+        trap 'rm -f "$tmp"' EXIT
+        task notice NOTICE_OUT="$tmp"
+        if ! diff -q NOTICE "$tmp"; then
+          echo "NOTICE is stale: run 'task notice'"; exit 1
+        fi
+
+  ##
+  ## Packaging
+  ##
+  manifests:
+    desc: Render the Kubernetes manifests
+    cmds: [kubectl kustomize deploy]
+
+  image:
+    desc: Build the container image
+    cmds:
+      - docker build -t {{.IMAGE}} .
+
+  image:check:
+    desc: Check the binaries and required files in the local image
+    cmds:
+      - bash scripts/check-image.sh {{.IMAGE}}
+
+  ##
+  ## CI
+  ##
+  # The checks of the CI workflow's main job, in the same order. CI runs
+  # test:ns, msrv and the image build as steps or jobs of their own.
+  ci:
+    desc: Run local CI checks
+    cmds:
+      - task: fmt:check
+      - task: lint
+      - task: notice:check
+      - task: test
+      - task: deny
+      - task: audit

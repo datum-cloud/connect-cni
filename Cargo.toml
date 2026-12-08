@@ -1,0 +1,59 @@
+[package]
+name = "connect-cni"
+description = "A CNI plugin and node daemon that attach Linux workloads to a Datum Galactic VPC over Datum Connect"
+version = "0.1.0"
+edition = "2024"
+# The minimum supported Rust version, the same as the SDK's.
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/datum-cloud/connect-cni"
+authors = ["Datum Cloud, Inc."]
+publish = false
+default-run = "connect-cnid"
+
+[[bin]]
+name = "connect-cni"
+path = "src/bin/connect-cni.rs"
+
+[[bin]]
+name = "connect-cnid"
+path = "src/bin/connect-cnid.rs"
+
+[dependencies]
+# The Datum Connect SDK, pinned to a connect-rust commit: connect-rust has no
+# release tag yet, and crates.io can't take it while it vendors h3. Move the
+# rev by hand, together with the conformance provider below. To build against
+# a local checkout, add to .cargo/config.toml:
+#   [patch."https://github.com/datum-cloud/connect-rust"]
+#   datum-connect = { path = "../connect-rust/datum-connect" }
+datum-connect = { git = "https://github.com/datum-cloud/connect-rust", rev = "66f97eb996700c65623b13f3801699aa30b65aa0", default-features = false, features = ["tun"] }
+futures-util = { version = "0.3", default-features = false }
+ipnet = { version = "2", features = ["serde"] }
+libc = "0.2"
+nix = { version = "0.30", features = ["fs", "hostname", "ioctl", "mount", "sched", "socket", "uio", "user"] }
+rtnetlink = "0.24"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+datum-connect-conformance = { git = "https://github.com/datum-cloud/connect-rust", rev = "66f97eb996700c65623b13f3801699aa30b65aa0" }
+tempfile = "3"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,42 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "local>datum-cloud/.github:renovate-config",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "kubernetes": {
+    "managerFilePatterns": ["/^deploy/.+\\.yaml$/"]
+  },
+  "packageRules": [
+    {
+      "description": "Group every crate minor update into one pull request, as the shared preset does for Go modules and npm packages.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor"],
+      "groupName": "Rust crates",
+      "groupSlug": "cargo-minor"
+    },
+    {
+      "description": "Group every crate patch update into one pull request of its own, so it opens without waiting for the minor updates' approval.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "Rust crates",
+      "groupSlug": "cargo-patch"
+    },
+    {
+      "description": "The Datum Connect SDK and its conformance provider are pinned to one connect-rust commit, moved by hand together (see Cargo.toml).",
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["datum-connect", "datum-connect-conformance"],
+      "enabled": false
+    },
+    {
+      "description": "The stable toolchain in rust-toolchain.toml and the Rust image the Dockerfile builds with move together, in the shared preset's CI tools group, after a two-day hold. The minimum Rust version in Cargo.toml is checked separately.",
+      "matchManagers": ["rust-toolchain", "dockerfile"],
+      "matchDepNames": ["rust"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "CI and build tools",
+      "groupSlug": "ci-tools",
+      "dependencyDashboardApproval": false,
+      "minimumReleaseAge": "2 days"
+    }
+  ]
+}

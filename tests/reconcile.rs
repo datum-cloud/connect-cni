@@ -1,0 +1,301 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reconciling SDK state and assignment changes (work package 8), against
+//! the conformance test provider at contract 0.1.
+
+mod common;
+
+use common::env::{Env, PEER};
+use datum_connect_conformance::H3Mode;
+use serde_json::{Value, json};
+
+fn peer() -> std::net::Ipv6Addr {
+    PEER.parse().unwrap()
+}
+
+fn attachment<'a>(i: &'a Value, ctr: &str) -> &'a Value {
+    i["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["containerID"] == ctr)
+        .expect("attachment")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transient_disconnect_and_the_http2_fallback_keep_the_attachment() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new().await;
+    env.profile("ded", "attachment", |_| {});
+    let p = env
+        .connector("ded", "c0", "2001:db8:10::/96", &["2001:db8:ff::/48"])
+        .await;
+    let _d = env.start_daemon();
+    let a = env.sandbox("a").await;
+    let r = env.add("n", "ded", "ctr-a", &a).await;
+
+    // The session ends; the SDK reconnects with the same assignment.
+    assert!(p.end_session());
+    env.eventually(10, "reconnect", || async {
+        let i = env.inspect().await;
+        attachment(&i, "ctr-a")["stats"]["reconnects"].as_u64() >= Some(1)
+            && attachment(&i, "ctr-a")["sdkState"] == "up"
+    })
+    .await;
+    env.check("n", "ded", "ctr-a", &a, r.ok()).await.ok();
+    a.udp_exchange(r.address(), peer(), b"back".to_vec())
+        .await
+        .unwrap();
+
+    // HTTP/3 refused: the SDK falls back to HTTP/2, which is healthy.
+    p.set_h3(H3Mode::Refuse(503));
+    assert!(p.end_session());
+    env.eventually(15, "fallback", || async {
+        attachment(&env.inspect().await, "ctr-a")["sdkState"] == "fallback"
+    })
+    .await;
+    env.check("n", "ded", "ctr-a", &a, r.ok()).await.ok();
+    a.udp_exchange(r.address(), peer(), b"h2".to_vec())
+        .await
+        .unwrap();
+    assert!(attachment(&env.inspect().await, "ctr-a")["health"]["needsRecreate"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_route_or_moved_prefix_marks_a_dedicated_attachment_for_recreation() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new().await;
+    env.profile("ded", "attachment", |v| {
+        v["routes"]["permitted"] = json!(["2001:db8::/32"])
+    });
+    let p0 = env
+        .connector(
+            "ded",
+            "c0",
+            "2001:db8:10::/96",
+            &["2001:db8:fe::/48", "2001:db8:ff::/48"],
+        )
+        .await;
+    let p1 = env
+        .connector("ded", "c1", "2001:db8:11::/96", &["2001:db8:ff::/48"])
+        .await;
+    let _d = env.start_daemon();
+    let (a, b) = (env.sandbox("a").await, env.sandbox("b").await);
+    let ra = env.add("n", "ded", "ctr-a", &a).await;
+    let rb = env.add("n", "ded", "ctr-b", &b).await;
+    // Connectors are leased in order.
+    assert_eq!(attachment(&env.inspect().await, "ctr-a")["connector"], "c0");
+    let (pa, pb) = (&p0, &p1);
+    assert_eq!(
+        ra.ok()["routes"],
+        json!([{"dst": "2001:db8:fe::/48"}, {"dst": "2001:db8:ff::/48"}])
+    );
+
+    // The provider withdraws a route a's result lists.
+    pa.advertise(vec!["2001:db8:ff::/48".parse().unwrap()]);
+    env.eventually(10, "route withdrawal noticed", || async {
+        attachment(&env.inspect().await, "ctr-a")["health"]["needsRecreate"].is_string()
+    })
+    .await;
+    let c = env.check("n", "ded", "ctr-a", &a, ra.ok()).await;
+    assert_eq!(c.err_code(), 104);
+    assert!(
+        c.out["details"].as_str().unwrap().contains("withdrew"),
+        "{}",
+        c.out
+    );
+    let routes: Vec<_> = a
+        .routes()
+        .await
+        .into_iter()
+        .filter(|r| r.ours)
+        .map(|r| r.dst.to_string())
+        .collect();
+    assert_eq!(
+        routes,
+        vec!["2001:db8:ff::/48"],
+        "only the withdrawn route was removed"
+    );
+
+    // b's provider moves its prefix: b's address is no longer assigned.
+    pb.assign(Some("2001:db8:71::/96".parse().unwrap()));
+    env.eventually(10, "prefix change noticed", || async {
+        attachment(&env.inspect().await, "ctr-b")["health"]["needsRecreate"]
+            .as_str()
+            .is_some_and(|s| s.contains("address changed"))
+    })
+    .await;
+    assert_eq!(
+        env.check("n", "ded", "ctr-b", &b, rb.ok()).await.err_code(),
+        104
+    );
+    // DEL still cleans up an attachment marked for recreation.
+    env.del("n", "ded", "ctr-b", &b.path_str()).await.ok();
+    assert!(!b.has_link("net1").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_prefix_withdraws_shared_members_and_new_members_use_it() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new().await;
+    env.profile("sh", "node", |_| {});
+    let p = env
+        .connector("sh", "c0", "2001:db8:20::/96", &["2001:db8:ff::/48"])
+        .await;
+    let _d = env.start_daemon();
+    let (a, b, c) = (
+        env.sandbox("a").await,
+        env.sandbox("b").await,
+        env.sandbox("c").await,
+    );
+    let ra = env.add("n", "sh", "ctr-a", &a).await;
+    let rb = env.add("n", "sh", "ctr-b", &b).await;
+
+    p.assign(Some("2001:db8:77::/96".parse().unwrap()));
+    env.eventually(10, "members withdrawn", || async {
+        env.inspect().await["tunnels"][0]["withdrawn"]
+            .as_object()
+            .is_some_and(|w| w.len() == 2)
+    })
+    .await;
+    for (sb, r, ctr) in [(&a, &ra, "ctr-a"), (&b, &rb, "ctr-b")] {
+        let chk = env.check("n", "sh", ctr, sb, r.ok()).await;
+        assert_eq!(chk.err_code(), 104, "{}", chk.out);
+        assert!(
+            chk.out["details"]
+                .as_str()
+                .unwrap()
+                .contains("outside the new assignment")
+        );
+    }
+    // New members get addresses from the new prefix and forward.
+    let rc = env.add("n", "sh", "ctr-c", &c).await;
+    assert!(
+        "2001:db8:77::/96"
+            .parse::<ipnet::Ipv6Net>()
+            .unwrap()
+            .contains(&rc.address()),
+        "{}",
+        rc.out
+    );
+    c.udp_exchange(rc.address(), peer(), b"new".to_vec())
+        .await
+        .unwrap();
+    env.check("n", "sh", "ctr-c", &c, rc.ok()).await.ok();
+
+    // A withdrawn route marks every member, the new one included.
+    p.advertise(vec!["2001:db8:fe::/48".parse().unwrap()]);
+    env.eventually(10, "route withdrawal noticed", || async {
+        env.inspect().await["tunnels"][0]["withdrawn"]
+            .as_object()
+            .is_some_and(|w| w.len() == 3)
+    })
+    .await;
+    assert_eq!(
+        env.check("n", "sh", "ctr-c", &c, rc.ok()).await.err_code(),
+        104
+    );
+    for (sb, ctr) in [(&a, "ctr-a"), (&b, "ctr-b"), (&c, "ctr-c")] {
+        env.del("n", "sh", ctr, &sb.path_str()).await.ok();
+    }
+    assert_eq!(env.inspect().await["tunnels"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_credential_is_terminal() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new().await;
+    env.profile("ded", "attachment", |_| {});
+    env.profile("sh", "node", |_| {});
+    let pd = env
+        .connector("ded", "c0", "2001:db8:10::/96", &["2001:db8:ff::/48"])
+        .await;
+    let ps = env
+        .connector("sh", "s0", "2001:db8:20::/96", &["2001:db8:ff::/48"])
+        .await;
+    let _d = env.start_daemon();
+    let (a, b, c) = (
+        env.sandbox("a").await,
+        env.sandbox("b").await,
+        env.sandbox("c").await,
+    );
+    let ra = env.add("n-ded", "ded", "ctr-a", &a).await;
+    let rb = env.add("n-sh", "sh", "ctr-b", &b).await;
+    for p in [&pd, &ps] {
+        p.rotate_token("someone-else");
+        assert!(p.end_session());
+    }
+    env.eventually(15, "revocation noticed", || async {
+        let i = env.inspect().await;
+        attachment(&i, "ctr-a")["health"]["needsRecreate"]
+            .as_str()
+            .is_some_and(|s| s.contains("revoked"))
+            && i["tunnels"][0]["needsRecreate"]
+                .as_str()
+                .is_some_and(|s| s.contains("revoked"))
+    })
+    .await;
+    assert_eq!(
+        env.check("n-ded", "ded", "ctr-a", &a, ra.ok())
+            .await
+            .err_code(),
+        104
+    );
+    assert_eq!(
+        env.check("n-sh", "sh", "ctr-b", &b, rb.ok())
+            .await
+            .err_code(),
+        104
+    );
+    // A failed shared tunnel takes no new member.
+    assert_eq!(env.add("n-sh", "sh", "ctr-c", &c).await.err_code(), 103);
+    let i = env.inspect().await.to_string();
+    assert!(
+        !i.contains("token-") && !i.contains("someone-else"),
+        "diagnostics leaked a credential"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_assignment_changes_converges_from_the_snapshot() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new().await;
+    env.profile("ded", "attachment", |v| {
+        v["routes"]["permitted"] = json!(["2001:db8::/32"])
+    });
+    let p = env
+        .connector("ded", "c0", "2001:db8:10::/96", &["2001:db8:ff::/48"])
+        .await;
+    let _d = env.start_daemon();
+    let a = env.sandbox("a").await;
+    let r = env.add("n", "ded", "ctr-a", &a).await;
+    // Far more updates than the SDK's 16-event buffer, all compatible, then
+    // one that withdraws the route.
+    for i in 0..60u16 {
+        p.advertise(vec![
+            "2001:db8:ff::/48".parse().unwrap(),
+            format!("2001:db8:{:x}::/48", 0x100 + i).parse().unwrap(),
+        ]);
+    }
+    p.advertise(vec!["2001:db8:fe::/48".parse().unwrap()]);
+    env.eventually(10, "withdrawal noticed after the burst", || async {
+        attachment(&env.inspect().await, "ctr-a")["health"]["needsRecreate"].is_string()
+    })
+    .await;
+    assert_eq!(
+        env.check("n", "ded", "ctr-a", &a, r.ok()).await.err_code(),
+        104
+    );
+}

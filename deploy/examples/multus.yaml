@@ -1,0 +1,89 @@
+# Copyright 2026 Datum Cloud, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Multus networks for both modes, and pods that use them. The network's
+# metadata.name is the CNI network name; each profile's
+# authorization.networks must list it, and authorization.namespaces must
+# list the pod's namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: team-a
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: vpc-a-shared
+  namespace: team-a
+spec:
+  config: |
+    {
+      "cniVersion": "1.1.0",
+      "name": "vpc-a-shared",
+      "type": "connect-cni",
+      "profile": "vpc-a-shared"
+    }
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: vpc-a-dedicated
+  namespace: team-a
+spec:
+  config: |
+    {
+      "cniVersion": "1.1.0",
+      "name": "vpc-a-dedicated",
+      "type": "connect-cni",
+      "profile": "vpc-a-dedicated",
+      "timeoutSeconds": 30
+    }
+---
+# Two pods share one node tunnel; each gets its own address from the
+# tunnel's prefix on net1.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: shared-1
+  namespace: team-a
+  annotations:
+    k8s.v1.cni.cncf.io/networks: vpc-a-shared
+spec:
+  nodeSelector:
+    connect-cni.datum.net/enabled: "true"
+  containers:
+    - name: app
+      image: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+      command: ["sleep", "infinity"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: shared-2
+  namespace: team-a
+  annotations:
+    k8s.v1.cni.cncf.io/networks: vpc-a-shared
+spec:
+  nodeSelector:
+    connect-cni.datum.net/enabled: "true"
+  containers:
+    - name: app
+      image: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+      command: ["sleep", "infinity"]
+---
+# One pod with its own tunnel and connector.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dedicated-1
+  namespace: team-a
+  annotations:
+    k8s.v1.cni.cncf.io/networks: vpc-a-dedicated
+spec:
+  nodeSelector:
+    connect-cni.datum.net/enabled: "true"
+  containers:
+    - name: app
+      image: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+      command: ["sleep", "infinity"]

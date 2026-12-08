@@ -1,0 +1,93 @@
+# Copyright 2026 Datum Cloud, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # renovate: datasource=github-releases depName=go-task/task
+  TASK_VERSION: '3.55.0'
+  CARGO_TERM_COLOR: always
+
+# Versions live in one place each, and the jobs read them from there: the
+# stable toolchain in rust-toolchain.toml, the minimum Rust version in
+# Cargo.toml, and the cargo tools in Taskfile.yaml.
+
+jobs:
+  ci:
+    name: Lint, test, supply chain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Read the pinned tool versions
+        id: tools
+        run: echo "list=$(task tools:list)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: ${{ steps.tools.outputs.list }}
+
+      # The same checks as a local `task ci`: rustfmt, clippy, the NOTICE
+      # drift check, unit tests, cargo deny and cargo audit.
+      - name: Run checks
+        run: task ci
+
+      # The daemon, plugin and kernel paths against the conformance
+      # provider, each test binary in a user, network and mount namespace.
+      # Ubuntu restricts unprivileged user namespaces through AppArmor; the
+      # runner is disposable, so lift that here.
+      - name: Run namespace tests
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          task test:ns
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # Reads rust-version from Cargo.toml and installs that toolchain.
+      - run: task msrv
+
+  image:
+    name: Build the image
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        run: docker build -t connect-cni:ci .
+      - name: Check both binaries and image contents
+        run: bash scripts/check-image.sh connect-cni:ci
+      - name: Render Kubernetes manifests
+        run: kubectl kustomize deploy >/dev/null

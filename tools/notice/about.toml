@@ -1,0 +1,20 @@
+# cargo about: `task notice` writes NOTICE from the crates the binaries
+# link. Keep `accepted` in step with deny.toml's [licenses] allow list.
+accepted = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+# Only what ships in the binaries: Linux targets, not test or build-time
+# crates, and not this repository's own crate.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+private = { ignore = true }
