@@ -193,7 +193,7 @@ async fn main() -> ExitCode {
     let daemon = match Daemon::new(cfg) {
         Ok(d) => d,
         Err(e) => {
-            error!(error = %e, "cannot open the state directory");
+            error!(error = %e, "cannot open or take ownership of the state directory");
             return ExitCode::FAILURE;
         }
     };

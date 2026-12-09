@@ -904,30 +904,41 @@ mod tests {
         drop(replacement.bind().unwrap());
     }
 
+    /// Kills and reaps the child, so a failed assertion leaves no lock
+    /// holder behind.
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn a_crashed_owner_releases_the_state_directory() {
         use std::io::BufRead;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "daemon::tests::lock_holder",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(LOCK_HOLDER_ENV, dir.path())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        let held = lines.any(|l| l.is_ok_and(|l| l.contains(LOCK_HELD)));
-        if !held {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the lock holder exited without taking the lock");
-        }
+        let mut child = KillOnDrop(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "daemon::tests::lock_holder",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(LOCK_HOLDER_ENV, dir.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut lines = std::io::BufReader::new(child.0.stdout.take().unwrap()).lines();
+        assert!(
+            lines.any(|l| l.is_ok_and(|l| l.contains(LOCK_HELD))),
+            "the lock holder exited without taking the lock"
+        );
 
         // Another process owns the directory.
         assert_eq!(
@@ -936,8 +947,8 @@ mod tests {
         );
 
         // SIGKILL runs no cleanup; the kernel still drops the lock.
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
         daemon(dir.path());
     }
 
