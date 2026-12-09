@@ -94,14 +94,20 @@ pub(crate) struct Live {
 struct Locks(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
 
 impl Locks {
+    fn mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop locks nobody holds or waits for.
+        map.retain(|_, m| Arc::strong_count(m) > 1);
+        map.entry(key.to_owned()).or_default().clone()
+    }
+
     async fn lock(&self, key: &str) -> OwnedMutexGuard<()> {
-        let m = {
-            let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            // Drop locks nobody holds or waits for.
-            map.retain(|_, m| Arc::strong_count(m) > 1);
-            map.entry(key.to_owned()).or_default().clone()
-        };
-        m.lock_owned().await
+        self.mutex(key).lock_owned().await
+    }
+
+    /// The lock on `key`, or `None` while someone else holds it.
+    fn try_lock(&self, key: &str) -> Option<OwnedMutexGuard<()>> {
+        self.mutex(key).try_lock_owned().ok()
     }
 }
 
@@ -123,6 +129,11 @@ impl Inner {
 
     pub(crate) async fn lock_attachment(&self, key: &str) -> OwnedMutexGuard<()> {
         self.attach_locks.lock(key).await
+    }
+
+    /// The attachment lock on `key`, or `None` while an operation holds it.
+    pub(crate) fn try_lock_attachment(&self, key: &str) -> Option<OwnedMutexGuard<()>> {
+        self.attach_locks.try_lock(key)
     }
 
     pub(crate) async fn lock_tunnel(&self, key: &str) -> OwnedMutexGuard<()> {
@@ -666,8 +677,16 @@ impl Daemon {
     /// no record and succeeds. A namespace that can't be checked, for any
     /// other reason, is left alone.
     ///
-    /// It also retries every teardown that stopped on an error, such as a
-    /// DEL whose lease release failed, until it finishes.
+    /// It also retries every record left in `Adding` or `Deleting`: an ADD
+    /// whose reversal failed, or a DEL, GC or reap whose teardown failed, for
+    /// example on a lease release error. Each pass retries until the
+    /// teardown finishes. This is safe because every operation holds the
+    /// attachment lock from the moment it writes `Adding` or `Deleting` until
+    /// it commits or removes the record. A record in either phase whose lock
+    /// is free is therefore abandoned, and tearing it down is what a retried
+    /// DEL would do. A record whose lock is held belongs to an operation in
+    /// progress and is skipped without waiting, so a slow ADD can't stall the
+    /// pass or startup recovery. The next pass looks at it again.
     pub async fn reap(&self) {
         reap(&self.inner).await;
     }
@@ -778,7 +797,14 @@ pub(crate) async fn reap(inner: &Arc<Inner>) {
         if r.phase == Phase::Committed && !sandbox_gone(&r) {
             continue;
         }
-        let _guard = inner.lock_attachment(&r.key).await;
+        let _guard = if r.phase == Phase::Committed {
+            inner.lock_attachment(&r.key).await
+        } else if let Some(guard) = inner.try_lock_attachment(&r.key) {
+            guard
+        } else {
+            info!(key = %r.key, phase = ?r.phase, "attachment is busy; retrying on the next pass");
+            continue;
+        };
         // Recheck under the lock: a DEL or a replacing ADD may have run. A
         // record that is not committed once the lock is free belongs to a
         // DEL, GC, reap or failed ADD whose teardown stopped on an error,
@@ -1212,6 +1238,59 @@ mod tests {
 
         assert_ok(del(&daemon).await);
         assert_ok(del(&daemon).await);
+    }
+
+    #[tokio::test]
+    async fn the_reaper_reverses_an_add_whose_reversal_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        let mut rec = committed(
+            Mode::Attachment,
+            "",
+            vec![Resource::PodTun {
+                ifname: IFNAME.into(),
+            }],
+        );
+        rec.phase = Phase::Adding;
+        rec.connector = Some(CONNECTOR.into());
+        daemon.inner.put(&rec).unwrap();
+        write_lease(&daemon);
+
+        daemon.reap().await;
+        assert!(record(&daemon).is_none(), "the reaper reversed the ADD");
+        assert!(
+            !lease_path(&daemon).exists(),
+            "the reaper released the lease"
+        );
+        assert_ok(del(&daemon).await);
+    }
+
+    #[tokio::test]
+    async fn the_reaper_skips_an_unfinished_attachment_while_it_is_busy() {
+        for phase in [Phase::Adding, Phase::Deleting] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = daemon(dir.path());
+            let mut rec = committed(Mode::Attachment, "", vec![]);
+            rec.phase = phase;
+            rec.connector = Some(CONNECTOR.into());
+            daemon.inner.put(&rec).unwrap();
+            write_lease(&daemon);
+
+            // An operation in progress holds the lock; the pass must not
+            // wait for it.
+            let busy = daemon.inner.lock_attachment(&key()).await;
+            tokio::time::timeout(Duration::from_secs(5), daemon.reap())
+                .await
+                .expect("the reaper does not wait for a busy attachment");
+            let kept = record(&daemon).expect("a busy record is left alone");
+            assert_eq!(kept.phase, phase);
+            assert!(lease_path(&daemon).is_file(), "the lease is kept");
+
+            drop(busy);
+            daemon.reap().await;
+            assert!(record(&daemon).is_none(), "the next pass finishes it");
+            assert!(!lease_path(&daemon).exists());
+        }
     }
 
     #[tokio::test]
