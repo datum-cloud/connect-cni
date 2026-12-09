@@ -380,9 +380,47 @@ pub struct CniResult {
     /// The routes the plugin installed.
     #[serde(default)]
     pub routes: Vec<Route>,
-    /// DNS settings; connect-cni sets none.
-    #[serde(default)]
-    pub dns: Value,
+    /// DNS settings; connect-cni sets none, so this is an empty object.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub dns: Dns,
+}
+
+/// DNS settings in a result. Every field is optional, and an empty value
+/// serializes as `{}`, the shape the specification gives the `dns` key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dns {
+    /// Name servers, in priority order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nameservers: Vec<String>,
+    /// The local domain for short names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Search domains, in priority order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search: Vec<String>,
+    /// Resolver options.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+/// Reads `null` as the default value, so results journaled before `dns`
+/// became an object still load.
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// Formats a hardware address the way CNI results carry it:
+/// lowercase hex octets separated by colons.
+pub fn format_mac(octets: &[u8]) -> String {
+    octets
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 impl CniResult {
@@ -428,10 +466,25 @@ impl CniResult {
     }
 }
 
-/// The VERSION answer.
-pub fn version_json() -> Value {
+/// The VERSION answer. `stdin` is the runtime's request, which names the
+/// CNI version it speaks in `cniVersion`. The answer echoes that version when
+/// connect-cni supports it, and otherwise reports [`CNI_VERSION`].
+pub fn version_json(stdin: &[u8]) -> Value {
+    let requested = serde_json::from_slice::<Value>(stdin).ok().and_then(|v| {
+        v.get("cniVersion")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    version_answer(requested.as_deref())
+}
+
+/// The VERSION answer for a runtime that asked with `requested`.
+pub fn version_answer(requested: Option<&str>) -> Value {
+    let version = requested
+        .filter(|v| SUPPORTED_VERSIONS.contains(v))
+        .unwrap_or(CNI_VERSION);
     serde_json::json!({
-        "cniVersion": CNI_VERSION,
+        "cniVersion": version,
         "supportedVersions": SUPPORTED_VERSIONS,
     })
 }
@@ -516,7 +569,7 @@ mod tests {
                     gw: None,
                 },
             ],
-            dns: Value::Null,
+            dns: Dns::default(),
         };
         let mut prev = serde_json::to_value(r.with_version("1.0.0")).unwrap();
         prev["routes"].as_array_mut().unwrap().reverse();

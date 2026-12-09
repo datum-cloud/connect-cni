@@ -342,3 +342,41 @@ async fn a_default_route_needs_consent_and_never_replaces_the_primary() {
     assert_eq!(b.default_routes().await, vec![(Some(eth0), false)]);
     assert!(b.has_link("eth0").await, "unrelated interfaces survive DEL");
 }
+
+/// Shared ADD reports the pod end of the veth with its hardware address and
+/// empty DNS settings as an object, for both CNI versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_add_reports_the_veth_mac_and_an_empty_dns_object() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new().await;
+    env.profile("sh", "node", |_| {});
+    let _p = env
+        .connector("sh", "c0", "2001:db8:20::/96", &["2001:db8:ff::/48"])
+        .await;
+    let _d = env.start_daemon();
+    for (i, version) in ["1.0.0", "1.1.0"].into_iter().enumerate() {
+        let sb = env.sandbox(&format!("v{i}")).await;
+        let container = format!("ctr-v{i}");
+        let r = env
+            .plugin(
+                "ADD",
+                "sh-net",
+                "sh",
+                &container,
+                "net1",
+                &sb.path_str(),
+                json!({"cniVersion": version}),
+            )
+            .await;
+        let out = r.ok();
+        assert_eq!(out["cniVersion"], version);
+        let mac = sb.mac("net1").await.expect("the veth has a MAC");
+        assert_eq!(out["interfaces"][0]["mac"], mac.as_str());
+        assert_eq!(out["dns"], json!({}));
+        env.del("sh-net", "sh", &container, &sb.path_str())
+            .await
+            .ok();
+    }
+}

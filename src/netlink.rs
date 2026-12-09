@@ -72,6 +72,8 @@ pub struct Link {
     pub mtu: Option<u32>,
     /// Whether it is administratively up.
     pub up: bool,
+    /// Its hardware address, formatted as in a CNI result, if it has one.
+    pub mac: Option<String>,
 }
 
 /// The link named `name`, if it exists.
@@ -91,6 +93,12 @@ pub async fn link(h: &Handle, name: &str) -> std::io::Result<Option<Link>> {
                 _ => None,
             }),
             up: m.header.flags.contains(LinkFlags::Up),
+            mac: m.attributes.iter().find_map(|a| match a {
+                LinkAttribute::Address(octets) if !octets.is_empty() => {
+                    Some(crate::cni::format_mac(octets))
+                }
+                _ => None,
+            }),
         })),
         Ok(None) => Ok(None),
         Err(e) if errno(&e) == Some(ENODEV) => Ok(None),

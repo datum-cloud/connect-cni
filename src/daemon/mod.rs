@@ -318,7 +318,7 @@ impl Daemon {
             Command::Check => self.check(req, fd).await.map(|()| None),
             Command::Status => self.status(req).await.map(|()| None),
             Command::Gc => self.gc(req).await.map(|()| None),
-            Command::Version => Ok(Some(cni::version_json())),
+            Command::Version => Ok(Some(cni::version_answer(Some(version)))),
         }
     }
 

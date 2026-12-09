@@ -175,6 +175,20 @@ impl Sandbox {
             .expect("find link")
     }
 
+    /// A link's hardware address in the sandbox, as a CNI result writes it.
+    pub async fn mac(&self, name: &str) -> Option<String> {
+        let name = name.to_owned();
+        self.ns
+            .run_async(move || async move {
+                let h = connect_cni::netlink::connect()?;
+                Ok(connect_cni::netlink::link(&h, &name)
+                    .await?
+                    .and_then(|l| l.mac))
+            })
+            .await
+            .expect("find link")
+    }
+
     /// Gives the sandbox a stand-in primary network: a dummy `eth0` with
     /// `fd00:10::5/64` and a default route through `fd00:10::1`.
     pub async fn add_primary(&self) {
