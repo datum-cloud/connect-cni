@@ -409,9 +409,15 @@ async fn shared_check_verifies_the_outbound_tunnel_path() {
     })
     .await
     .unwrap();
-    degraded(
-        env.check("n", "sh", "ctr-a", &a, r.ok()).await,
-        "routing-namespace TUN ctun0 is missing",
+    // The client loses its device too and may report that first, so either
+    // reason will do.
+    let chk = env.check("n", "sh", "ctr-a", &a, r.ok()).await;
+    assert_eq!(chk.err_code(), 104, "{}", chk.out);
+    let why = format!("{} {}", chk.out["msg"], chk.out["details"]);
+    assert!(
+        why.contains("routing-namespace TUN ctun0 is missing") || why.contains("shared tunnel is"),
+        "{}",
+        chk.out
     );
     env.del("n", "sh", "ctr-a", &a.path_str()).await.ok();
 }
