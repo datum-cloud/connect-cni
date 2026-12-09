@@ -145,6 +145,42 @@ pub async fn delete_link(h: &Handle, name: &str) -> std::io::Result<()> {
     }
 }
 
+/// The name of the link at `index`, if one exists.
+pub async fn link_name(h: &Handle, index: u32) -> std::io::Result<Option<String>> {
+    match h.link().get().match_index(index).execute().try_next().await {
+        Ok(Some(m)) => Ok(m.attributes.into_iter().find_map(|a| match a {
+            LinkAttribute::IfName(n) => Some(n),
+            _ => None,
+        })),
+        Ok(None) => Ok(None),
+        Err(e) if errno(&e) == Some(ENODEV) => Ok(None),
+        Err(e) => Err(io(format_args!("find link {index}"), e)),
+    }
+}
+
+/// Renames the link at `index`, which must be down. Fails with
+/// `AlreadyExists` if `name` is taken.
+pub async fn rename_link(h: &Handle, index: u32, name: &str) -> std::io::Result<()> {
+    h.link()
+        .set(
+            LinkUnspec::new_with_index(index)
+                .name(name.to_owned())
+                .build(),
+        )
+        .execute()
+        .await
+        .map_err(|e| io(format_args!("rename link {index} to {name}"), e))
+}
+
+/// Deletes the link at `index`. A missing link is not an error.
+pub async fn delete_link_index(h: &Handle, index: u32) -> std::io::Result<()> {
+    match h.link().del(index).execute().await {
+        Ok(()) => Ok(()),
+        Err(e) if errno(&e) == Some(ENODEV) => Ok(()),
+        Err(e) => Err(io(format_args!("delete link {index}"), e)),
+    }
+}
+
 /// Creates a veth pair `name`/`peer` here and moves `peer` into the
 /// namespace open on `peer_ns`.
 pub async fn add_veth(h: &Handle, name: &str, peer: &str, peer_ns: RawFd) -> std::io::Result<()> {

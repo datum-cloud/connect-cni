@@ -25,7 +25,9 @@ use tracing::{info, warn};
 use super::podnet::{self, LinkPlan, POD_LL, ROUTER_LL};
 use super::{Inner, Running, internal, monitor};
 use crate::cni::{CniError, CniResult, Code, Interface, IpConfig, Route};
-use crate::journal::{AttachmentRecord, Resource, TunnelPhase, TunnelRecord, tunnel_key};
+use crate::journal::{
+    AttachmentRecord, Resource, TunnelPhase, TunnelRecord, peer_ifname, tunnel_key,
+};
 use crate::netlink::{self, RouteSpec, RuleKind, RuleSpec};
 use crate::netns::{self, Netns};
 use crate::pool::Pool;
@@ -45,7 +47,7 @@ pub(crate) fn owner(tkey: &str) -> String {
 
 /// The routing-namespace end of a member's veth.
 pub(crate) fn peer_name(key: &str) -> String {
-    format!("cc{}", &key[..12])
+    peer_ifname(key)
 }
 
 /// Why the assignment `prefix`, with the client's own `client_address`,
@@ -392,6 +394,13 @@ pub(crate) async fn add(
     let rns_fd = rns
         .try_clone()
         .map_err(|e| internal("open the routing namespace", e))?;
+    // Recorded before the pair exists, so an interruption after the kernel
+    // creates it still leaves a record of it for recovery.
+    rec.resources.push(Resource::PendingVeth {
+        ifname: rec.ifname.clone(),
+        peer: peer.clone(),
+    });
+    inner.put(rec)?;
     // The pod end's hardware address goes in the result.
     let mac = {
         let (ifname, peer) = (rec.ifname.clone(), peer.clone());
@@ -409,6 +418,8 @@ pub(crate) async fn add(
             _ => internal("create the veth", e),
         })?
     };
+    rec.resources
+        .retain(|r| !matches!(r, Resource::PendingVeth { .. }));
     rec.resources.push(Resource::Veth {
         ifname: rec.ifname.clone(),
         peer: peer.clone(),
@@ -722,7 +733,29 @@ pub(crate) async fn teardown(
                     .map_err(|e| internal("remove the veth", e))?;
                 }
             }
-            Resource::PodTun { .. } => {}
+            Resource::PendingVeth { peer, .. } => {
+                // Only the peer's name is this attachment's own: removing
+                // it removes both ends, wherever the pair got to.
+                if let Some(rns) = &rns {
+                    let peer = peer.clone();
+                    rns.run_async(move || async move {
+                        let h = netlink::connect()?;
+                        netlink::delete_link(&h, &peer).await
+                    })
+                    .await
+                    .map_err(|e| internal("remove the veth", e))?;
+                }
+                if let Some(ns) = ns {
+                    let peer = peer.clone();
+                    ns.run_async(move || async move {
+                        let h = netlink::connect()?;
+                        netlink::delete_link(&h, &peer).await
+                    })
+                    .await
+                    .map_err(|e| internal("remove the veth", e))?;
+                }
+            }
+            Resource::PodTun { .. } | Resource::PendingTun { .. } => {}
         }
         rec.resources.retain(|r| r != &res);
         inner.put(rec)?;
