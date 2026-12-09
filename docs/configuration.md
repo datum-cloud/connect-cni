@@ -62,7 +62,10 @@ Multus.
 
 CNI 1.1 STATUS checks the named profile and returns code 50 when the network
 cannot currently admit a new attachment. For node mode, an existing shared
-tunnel can admit members while its sole connector is leased. CNI 1.1 GC
+tunnel can admit members while its sole connector is leased, but only while
+its client forwards (up, or on the HTTP/2 fallback) on its current
+assignment. While it reconnects or restarts, STATUS returns code 50 and ADD
+returns code 11 (try again later). CNI 1.1 GC
 requires `cni.dev/valid-attachments`. Pass an empty list when the runtime
 has no valid attachments for the named network.
 

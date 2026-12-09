@@ -92,6 +92,11 @@ fn masque_config(
     Ok(c)
 }
 
+/// Whether a client in `state` forwards: up or on a fallback path.
+pub fn forwards(state: State) -> bool {
+    matches!(state, State::Up | State::Fallback)
+}
+
 fn sdk_err(what: &str, e: datum_connect::Error) -> CniError {
     CniError::new(Code::Internal, format!("SDK: {what}")).with_details(e)
 }
@@ -142,7 +147,7 @@ impl Sdk {
 
     /// Whether the client forwards: up or on a fallback path.
     pub fn forwarding(&self) -> bool {
-        matches!(self.client.state(), State::Up | State::Fallback)
+        forwards(self.client.state())
     }
 
     /// Waits up to `deadline` for the client to forward, and returns its

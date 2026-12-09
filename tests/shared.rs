@@ -12,7 +12,8 @@ use std::net::Ipv6Addr;
 use std::time::Duration;
 
 use common::env::{Env, PEER};
-use serde_json::json;
+use datum_connect_conformance::H3Mode;
+use serde_json::{Value, json};
 
 fn peer() -> Ipv6Addr {
     PEER.parse().unwrap()
@@ -423,4 +424,111 @@ async fn shared_add_reports_the_veth_mac_and_an_empty_dns_object() {
             .await
             .ok();
     }
+}
+
+fn tunnel_state(i: &Value) -> Option<String> {
+    i["tunnels"][0]["sdkState"].as_str().map(str::to_owned)
+}
+
+fn tunnel_members(i: &Value) -> usize {
+    i["tunnels"][0]["members"]
+        .as_object()
+        .map_or(0, |m| m.len())
+}
+
+/// Only a shared tunnel whose client forwards on its current assignment
+/// admits a new member or reports capacity: not while the provider is
+/// unreachable, nor while a restarted daemon's client reconnects. A healthy
+/// HTTP/2 fallback forwards, so it admits.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_forwarding_shared_tunnel_admits_members_or_reports_capacity() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new().await;
+    env.profile("sh", "node", |_| {});
+    let p = env
+        .connector("sh", "c0", "2001:db8:20::/96", &["2001:db8:ff::/48"])
+        .await;
+    let d = env.start_daemon();
+    let a = env.sandbox("a").await;
+    let ra = env.add("n", "sh", "ctr-a", &a).await;
+    env.plugin("STATUS", "n", "sh", "", "", "", json!({}))
+        .await
+        .ok();
+
+    // Disconnected: the provider stops answering on either transport.
+    p.set_h3(H3Mode::Unanswered);
+    p.refuse(Some((503, vec![])));
+    assert!(p.end_session());
+    env.eventually(10, "shared tunnel disconnected", || async {
+        !matches!(
+            tunnel_state(&env.inspect().await).as_deref(),
+            Some("up" | "fallback")
+        )
+    })
+    .await;
+    let r = env.plugin("STATUS", "n", "sh", "", "", "", json!({})).await;
+    assert_eq!(r.err_code(), 50, "a disconnected tunnel has no capacity");
+    let x = env.sandbox("x").await;
+    let r = env.add("n", "sh", "ctr-x", &x).await;
+    assert_eq!(r.err_code(), 11, "{}", r.out);
+    assert!(!x.has_link("net1").await);
+    assert_eq!(tunnel_members(&env.inspect().await), 1);
+    assert_eq!(
+        env.check("n", "sh", "ctr-a", &a, ra.ok()).await.err_code(),
+        104
+    );
+
+    // Restarting: the daemon comes back while the provider is still
+    // unreachable, so its client reconnects.
+    d.crash();
+    let _d = env.start_daemon();
+    env.eventually(10, "shared tunnel restarted", || async {
+        tunnel_state(&env.inspect().await).is_some()
+    })
+    .await;
+    let r = env.plugin("STATUS", "n", "sh", "", "", "", json!({})).await;
+    assert_eq!(r.err_code(), 50, "a restarting tunnel has no capacity");
+    let r = env.add("n", "sh", "ctr-x", &x).await;
+    assert_eq!(r.err_code(), 11, "{}", r.out);
+    assert!(!x.has_link("net1").await);
+    assert_eq!(tunnel_members(&env.inspect().await), 1);
+
+    // A healthy fallback: HTTP/3 is refused and HTTP/2 forwards.
+    p.set_h3(H3Mode::Refuse(503));
+    p.refuse(None);
+    env.eventually(30, "shared tunnel on the fallback", || async {
+        tunnel_state(&env.inspect().await).as_deref() == Some("fallback")
+    })
+    .await;
+    env.plugin("STATUS", "n", "sh", "", "", "", json!({}))
+        .await
+        .ok();
+    let b = env.sandbox("b").await;
+    let rb = env.add("n", "sh", "ctr-b", &b).await;
+    b.udp_exchange(rb.address(), peer(), b"fallback".to_vec())
+        .await
+        .unwrap();
+
+    // Forwarding on the preferred path again.
+    p.set_h3(H3Mode::Normal);
+    assert!(p.end_session());
+    env.eventually(30, "shared tunnel up", || async {
+        tunnel_state(&env.inspect().await).as_deref() == Some("up")
+    })
+    .await;
+    env.plugin("STATUS", "n", "sh", "", "", "", json!({}))
+        .await
+        .ok();
+    let rx = env.add("n", "sh", "ctr-x", &x).await;
+    x.udp_exchange(rx.address(), peer(), b"up".to_vec())
+        .await
+        .unwrap();
+    env.check("n", "sh", "ctr-a", &a, ra.ok()).await.ok();
+    assert_eq!(tunnel_members(&env.inspect().await), 3);
+    for (sb, ctr) in [(&a, "ctr-a"), (&b, "ctr-b"), (&x, "ctr-x")] {
+        env.del("n", "sh", ctr, &sb.path_str()).await.ok();
+    }
+    assert_eq!(env.inspect().await["tunnels"], json!([]));
 }
