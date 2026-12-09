@@ -756,6 +756,17 @@ async fn a_shared_add_interrupted_at_veth_creation_is_reclaimed_on_restart() {
         "the committed member keeps its veth"
     );
 
+    // A restarted daemon's shared tunnel admits members only once its
+    // client forwards on its assignment, and answers ADD with try again
+    // later until then (docs/configuration.md).
+    env.eventually(10, "the restarted shared tunnel forwards", || async {
+        matches!(
+            env.inspect().await["tunnels"][0]["sdkState"].as_str(),
+            Some("up" | "fallback")
+        )
+    })
+    .await;
+
     // The names are free again: the same attachments succeed.
     env.add("n", "sh", "ctr-a", &a).await.ok();
     env.add("n", "sh", "ctr-b", &b).await.ok();
