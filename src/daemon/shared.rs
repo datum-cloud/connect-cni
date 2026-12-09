@@ -410,12 +410,17 @@ pub(crate) async fn add(
             Ok(netlink::link(&h, &ifname).await?.and_then(|l| l.mac))
         })
         .await
-        .map_err(|e| match e.raw_os_error() {
-            Some(libc::EEXIST) => CniError::new(
-                Code::InvalidConfig,
-                format!("interface {} already exists in the sandbox", rec.ifname),
-            ),
-            _ => internal("create the veth", e),
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                || e.raw_os_error() == Some(libc::EEXIST)
+            {
+                CniError::new(
+                    Code::InvalidConfig,
+                    format!("interface {} already exists in the sandbox", rec.ifname),
+                )
+            } else {
+                internal("create the veth", e)
+            }
         })?
     };
     rec.resources

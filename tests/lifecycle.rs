@@ -760,7 +760,7 @@ async fn a_shared_add_interrupted_at_veth_creation_is_reclaimed_on_restart() {
     env.add("n", "sh", "ctr-a", &a).await.ok();
     env.add("n", "sh", "ctr-b", &b).await.ok();
     // An ADD that meets the existing interface fails and leaves it.
-    env.add("n", "sh", "ctr-c", &c).await.err_code();
+    assert_eq!(env.add("n", "sh", "ctr-c", &c).await.err_code(), 7);
     assert!(c.has_link("net1").await);
     assert_eq!(env.records(), 3);
 }
