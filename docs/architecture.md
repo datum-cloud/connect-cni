@@ -31,6 +31,15 @@ leases, SDK clients, and networking resources.
    recreation. DEL releases owned resources. Recovery uses the journal to
    reconcile interrupted operations before serving requests.
 
+ADD records each sandbox interface before it creates it, under a name that
+only that attachment uses. The dedicated TUN is created under a staging name
+derived from the attachment key, and its index is recorded before it is
+renamed to the requested interface name. The shared veth is recorded by its
+routing-namespace end, which is also derived from the key. Recovery after an
+interruption at any point therefore removes the interface that ADD created,
+and leaves an interface that was already in the sandbox under the requested
+name.
+
 ## Namespace mounts and privileges
 
 The daemon needs `CAP_NET_ADMIN` for network programming, `CAP_SYS_ADMIN`

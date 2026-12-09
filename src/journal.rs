@@ -48,6 +48,30 @@ pub enum Resource {
         /// Its name.
         ifname: String,
     },
+    /// A TUN that ADD is creating in the pod namespace (attachment mode),
+    /// recorded before it exists. It is created as `staging`, a name only
+    /// this attachment uses, its `index` is recorded, and only then is it
+    /// renamed to `ifname`. Removal takes the link named `staging` or the
+    /// link at `index`, never an interface ADD did not create.
+    PendingTun {
+        /// The name it is created under: [`staging_ifname`].
+        staging: String,
+        /// The name it is renamed to.
+        ifname: String,
+        /// Its index once created.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+    },
+    /// A veth pair that ADD is creating (node mode), recorded before it
+    /// exists. Removal goes through `peer`, a name only this attachment
+    /// uses, in the pod or routing namespace; removing it removes both
+    /// ends. A pod interface named `ifname` is never removed directly.
+    PendingVeth {
+        /// The pod end.
+        ifname: String,
+        /// The routing-namespace end: [`peer_ifname`].
+        peer: String,
+    },
     /// A veth pair: `ifname` in the pod namespace, `peer` in the tunnel's
     /// routing namespace (node mode). Removing either end removes both.
     Veth {
@@ -188,6 +212,19 @@ pub fn attachment_key(network: &str, container_id: &str, ifname: &str) -> String
         h.update([0]);
     }
     hex(&h.finalize())[..24].to_owned()
+}
+
+/// The name an attachment's TUN is created under before it is renamed to
+/// the requested interface name. It is derived from the attachment key, so
+/// a link with this name in the sandbox belongs to that attachment.
+pub fn staging_ifname(key: &str) -> String {
+    format!("cs{}", &key[..12])
+}
+
+/// The routing-namespace end of a member's veth, derived from the
+/// attachment key.
+pub fn peer_ifname(key: &str) -> String {
+    format!("cc{}", &key[..12])
 }
 
 /// The key of a shared tunnel.

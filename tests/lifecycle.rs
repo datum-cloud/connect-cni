@@ -9,7 +9,12 @@ mod common;
 
 use std::time::Duration;
 
+use common::Sandbox;
 use common::env::{Env, PEER, run_plugin};
+use connect_cni::journal::{
+    AttachmentRecord, Phase, Resource, Store, attachment_key, peer_ifname, staging_ifname,
+};
+use connect_cni::netns::Netns;
 use serde_json::json;
 
 fn peer() -> std::net::Ipv6Addr {
@@ -483,6 +488,281 @@ async fn a_crash_before_any_resource_and_orphaned_leases_are_cleaned() {
     let _d = env.start_daemon();
     assert_eq!(env.records(), 0);
     assert_eq!(env.leases("ded"), 0);
+}
+
+/// Writes the record an ADD of `net1` interrupted before it recorded its
+/// interface leaves: phase `Adding` with only the pending resource.
+fn interrupted(
+    env: &Env,
+    network: &str,
+    profile: &str,
+    container: &str,
+    sb: &Sandbox,
+    tunnel: Option<String>,
+    resource: Resource,
+) {
+    let store = Store::open(env.path("state")).unwrap();
+    let profile = connect_cni::profile::Profile::parse(
+        &std::fs::read_to_string(env.path(&format!("profiles/{profile}.json"))).unwrap(),
+    )
+    .unwrap();
+    store
+        .put_attachment(&AttachmentRecord {
+            key: attachment_key(network, container, "net1"),
+            network: network.into(),
+            container_id: container.into(),
+            ifname: "net1".into(),
+            phase: Phase::Adding,
+            netns_path: sb.path_str(),
+            netns_id: connect_cni::daemon::ns_identity(&sb.path_str()).unwrap(),
+            revision: profile.revision(),
+            mode: profile.mode,
+            profile,
+            connector: None,
+            tunnel,
+            address: None,
+            routes: vec![],
+            resources: vec![resource],
+            result: None,
+            health: Default::default(),
+            created: 0,
+        })
+        .unwrap();
+}
+
+/// Creates a persistent TUN named `name` in `ns`, as ADD does, and returns
+/// its index.
+async fn tun_in(ns: &Netns, name: &str) -> u32 {
+    let name = name.to_owned();
+    ns.run_async(move || async move {
+        drop(connect_cni::tun::create(&name)?);
+        let h = connect_cni::netlink::connect()?;
+        Ok(connect_cni::netlink::link(&h, &name)
+            .await?
+            .expect("tun")
+            .index)
+    })
+    .await
+    .unwrap()
+}
+
+/// Gives `ns` an interface named `name` that connect-cni did not create.
+async fn foreign_in(ns: &Netns, name: &str) {
+    let name = name.to_owned();
+    ns.run_async(move || async move {
+        let h = connect_cni::netlink::connect()?;
+        h.link()
+            .add(rtnetlink::LinkDummy::new(&name).build())
+            .execute()
+            .await
+            .map_err(std::io::Error::other)
+    })
+    .await
+    .unwrap()
+}
+
+async fn has_link_in(ns: &Netns, name: &str) -> bool {
+    let name = name.to_owned();
+    ns.run_async(move || async move {
+        let h = connect_cni::netlink::connect()?;
+        Ok(connect_cni::netlink::link(&h, &name).await?.is_some())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dedicated_add_interrupted_at_tun_creation_is_reclaimed_on_restart() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new().await;
+    env.profile("ded", "attachment", |_| {});
+    for (c, prefix) in [("c0", "2001:db8:10::/96"), ("c1", "2001:db8:11::/96")] {
+        env.connector("ded", c, prefix, &["2001:db8:ff::/48"]).await;
+    }
+    let (a, b, c) = (
+        env.sandbox("a").await,
+        env.sandbox("b").await,
+        env.sandbox("c").await,
+    );
+    let staging = |ctr: &str| staging_ifname(&attachment_key("n", ctr, "net1"));
+
+    // Stopped after the kernel created the TUN, before its index was
+    // recorded: it still has its staging name.
+    tun_in(&a.ns, &staging("ctr-a")).await;
+    interrupted(
+        &env,
+        "n",
+        "ded",
+        "ctr-a",
+        &a,
+        None,
+        Resource::PendingTun {
+            staging: staging("ctr-a"),
+            ifname: "net1".into(),
+            index: None,
+        },
+    );
+    // Stopped after the rename, before the journal recorded the TUN: only
+    // its recorded index ties net1 to the ADD.
+    let index = tun_in(&b.ns, &staging("ctr-b")).await;
+    b.ns.run_async(move || async move {
+        let h = connect_cni::netlink::connect()?;
+        connect_cni::netlink::rename_link(&h, index, "net1").await
+    })
+    .await
+    .unwrap();
+    interrupted(
+        &env,
+        "n",
+        "ded",
+        "ctr-b",
+        &b,
+        None,
+        Resource::PendingTun {
+            staging: staging("ctr-b"),
+            ifname: "net1".into(),
+            index: Some(index),
+        },
+    );
+    // net1 was already in the sandbox; the ADD's TUN couldn't take its
+    // name and the ADD stopped before reversing.
+    foreign_in(&c.ns, "net1").await;
+    let index = tun_in(&c.ns, &staging("ctr-c")).await;
+    interrupted(
+        &env,
+        "n",
+        "ded",
+        "ctr-c",
+        &c,
+        None,
+        Resource::PendingTun {
+            staging: staging("ctr-c"),
+            ifname: "net1".into(),
+            index: Some(index),
+        },
+    );
+
+    let _d = env.start_daemon();
+    assert_eq!(env.records(), 0);
+    assert!(!a.has_link(&staging("ctr-a")).await && !a.has_link("net1").await);
+    assert!(!b.has_link(&staging("ctr-b")).await && !b.has_link("net1").await);
+    assert!(!c.has_link(&staging("ctr-c")).await);
+    assert!(c.has_link("net1").await, "the existing interface stays");
+
+    // The names are free again: the same attachments succeed.
+    env.add("n", "ded", "ctr-a", &a).await.ok();
+    env.add("n", "ded", "ctr-b", &b).await.ok();
+    // An ADD that meets the existing interface fails and leaves it.
+    env.del("n", "ded", "ctr-a", &a.path_str()).await.ok();
+    assert_eq!(env.add("n", "ded", "ctr-c", &c).await.err_code(), 7);
+    assert!(c.has_link("net1").await);
+    assert!(!c.has_link(&staging("ctr-c")).await);
+    assert_eq!(env.records(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_add_interrupted_at_veth_creation_is_reclaimed_on_restart() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new().await;
+    env.profile("sh", "node", |_| {});
+    env.connector("sh", "s0", "2001:db8:20::/96", &["2001:db8:ff::/48"])
+        .await;
+    let d = env.start_daemon();
+    let z = env.sandbox("z").await;
+    env.add("n", "sh", "ctr-z", &z).await.ok();
+    d.crash();
+
+    let store = Store::open(env.path("state")).unwrap();
+    let t = store.tunnels().unwrap().pop().expect("the shared tunnel");
+    let rns = Netns::open(&t.netns_path).unwrap();
+    let (a, b, c) = (
+        env.sandbox("a").await,
+        env.sandbox("b").await,
+        env.sandbox("c").await,
+    );
+    let peer = |ctr: &str| peer_ifname(&attachment_key("n", ctr, "net1"));
+    let pending = |ctr: &str| Resource::PendingVeth {
+        ifname: "net1".into(),
+        peer: peer(ctr),
+    };
+
+    // Stopped after the pair was made and its end moved to the routing
+    // namespace, before the journal recorded it.
+    {
+        let (p, rns_fd) = (peer("ctr-a"), rns.try_clone().unwrap());
+        a.ns.run_async(move || async move {
+            use std::os::fd::AsRawFd;
+            let h = connect_cni::netlink::connect()?;
+            connect_cni::netlink::add_veth(&h, "net1", &p, rns_fd.as_raw_fd()).await
+        })
+        .await
+        .unwrap();
+    }
+    interrupted(
+        &env,
+        "n",
+        "sh",
+        "ctr-a",
+        &a,
+        Some(t.key.clone()),
+        pending("ctr-a"),
+    );
+    // Stopped before the end was moved: both are in the sandbox.
+    {
+        let p = peer("ctr-b");
+        b.ns.run_async(move || async move {
+            let h = connect_cni::netlink::connect()?;
+            h.link()
+                .add(rtnetlink::LinkVeth::new("net1", &p).build())
+                .execute()
+                .await
+                .map_err(std::io::Error::other)
+        })
+        .await
+        .unwrap();
+    }
+    interrupted(
+        &env,
+        "n",
+        "sh",
+        "ctr-b",
+        &b,
+        Some(t.key.clone()),
+        pending("ctr-b"),
+    );
+    // net1 was already in the sandbox, so nothing was created.
+    foreign_in(&c.ns, "net1").await;
+    interrupted(
+        &env,
+        "n",
+        "sh",
+        "ctr-c",
+        &c,
+        Some(t.key.clone()),
+        pending("ctr-c"),
+    );
+
+    let _d = env.start_daemon();
+    assert_eq!(env.records(), 1, "only the committed member stays");
+    assert!(!a.has_link("net1").await && !has_link_in(&rns, &peer("ctr-a")).await);
+    assert!(!b.has_link("net1").await && !b.has_link(&peer("ctr-b")).await);
+    assert!(c.has_link("net1").await, "the existing interface stays");
+    assert!(
+        z.has_link("net1").await,
+        "the committed member keeps its veth"
+    );
+
+    // The names are free again: the same attachments succeed.
+    env.add("n", "sh", "ctr-a", &a).await.ok();
+    env.add("n", "sh", "ctr-b", &b).await.ok();
+    // An ADD that meets the existing interface fails and leaves it.
+    assert_eq!(env.add("n", "sh", "ctr-c", &c).await.err_code(), 7);
+    assert!(c.has_link("net1").await);
+    assert_eq!(env.records(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use super::podnet::{self, LinkPlan};
 use super::{Inner, Running, internal, monitor};
 use crate::cni::{CniError, CniResult, Code, Interface, IpConfig, Route};
-use crate::journal::{AttachmentRecord, Resource};
+use crate::journal::{AttachmentRecord, Resource, staging_ifname};
 use crate::netlink;
 use crate::netns::Netns;
 use crate::pool::Pool;
@@ -74,21 +74,7 @@ pub(crate) async fn add(
     rec.connector = Some(connector.clone());
     inner.put(rec)?;
 
-    let ifname = rec.ifname.clone();
-    let fd = ns
-        .run(move || tun::create(&ifname))
-        .await
-        .map_err(|e| match e.raw_os_error() {
-            Some(libc::EBUSY) | Some(libc::EEXIST) => CniError::new(
-                Code::InvalidConfig,
-                format!("interface {} already exists in the sandbox", rec.ifname),
-            ),
-            _ => internal("create the TUN", e),
-        })?;
-    rec.resources.push(Resource::PodTun {
-        ifname: rec.ifname.clone(),
-    });
-    inner.put(rec)?;
+    let fd = create_tun(inner, rec, ns).await?;
 
     let (sdk, mut events) = start_sdk(inner, rec, fd)?;
     let network = match sdk.wait_up(&mut events, deadline).await {
@@ -152,6 +138,71 @@ pub(crate) async fn add(
     })
 }
 
+/// Creates the attachment's persistent TUN so that every point at which ADD
+/// can stop leaves a record that identifies it. The TUN is made under the
+/// attachment's staging name, recorded with its index, and only then renamed
+/// to the requested name, so recovery never mistakes an interface that was
+/// already in the sandbox for its own.
+async fn create_tun(
+    inner: &Arc<Inner>,
+    rec: &mut AttachmentRecord,
+    ns: &Netns,
+) -> Result<std::os::fd::OwnedFd, CniError> {
+    let staging = staging_ifname(&rec.key);
+    rec.resources.push(Resource::PendingTun {
+        staging: staging.clone(),
+        ifname: rec.ifname.clone(),
+        index: None,
+    });
+    inner.put(rec)?;
+
+    let (fd, index) = {
+        let staging = staging.clone();
+        ns.run_async(move || async move {
+            let fd = tun::create(&staging)?;
+            let h = netlink::connect()?;
+            let l = netlink::link(&h, &staging)
+                .await?
+                .ok_or_else(|| std::io::Error::other(format!("{staging} vanished")))?;
+            Ok((fd, l.index))
+        })
+        .await
+        .map_err(|e| internal("create the TUN", e))?
+    };
+    for r in &mut rec.resources {
+        if let Resource::PendingTun { index: i, .. } = r {
+            *i = Some(index);
+        }
+    }
+    inner.put(rec)?;
+
+    let ifname = rec.ifname.clone();
+    ns.run_async(move || async move {
+        let h = netlink::connect()?;
+        netlink::rename_link(&h, index, &ifname).await
+    })
+    .await
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists
+            || matches!(e.raw_os_error(), Some(libc::EBUSY) | Some(libc::EEXIST))
+        {
+            CniError::new(
+                Code::InvalidConfig,
+                format!("interface {} already exists in the sandbox", rec.ifname),
+            )
+        } else {
+            internal("name the TUN", e)
+        }
+    })?;
+    rec.resources
+        .retain(|r| !matches!(r, Resource::PendingTun { .. }));
+    rec.resources.push(Resource::PodTun {
+        ifname: rec.ifname.clone(),
+    });
+    inner.put(rec)?;
+    Ok(fd)
+}
+
 pub(crate) async fn check(
     inner: &Arc<Inner>,
     rec: &AttachmentRecord,
@@ -202,14 +253,33 @@ pub(crate) async fn teardown(
     }
     for res in rec.resources.clone().into_iter().rev() {
         // Without the namespace the TUN went with it.
-        if let (Resource::PodTun { ifname }, Some(ns)) = (&res, ns) {
-            let name = ifname.clone();
-            ns.run_async(move || async move {
-                let h = netlink::connect()?;
-                netlink::delete_link(&h, &name).await
-            })
-            .await
-            .map_err(|e| internal("remove the TUN", e))?;
+        match (&res, ns) {
+            (Resource::PodTun { ifname }, Some(ns)) => {
+                let name = ifname.clone();
+                ns.run_async(move || async move {
+                    let h = netlink::connect()?;
+                    netlink::delete_link(&h, &name).await
+                })
+                .await
+                .map_err(|e| internal("remove the TUN", e))?;
+            }
+            (
+                Resource::PendingTun {
+                    staging,
+                    ifname,
+                    index,
+                },
+                Some(ns),
+            ) => {
+                let (staging, ifname, index) = (staging.clone(), ifname.clone(), *index);
+                ns.run_async(move || async move {
+                    let h = netlink::connect()?;
+                    remove_pending_tun(&h, &staging, &ifname, index).await
+                })
+                .await
+                .map_err(|e| internal("remove the TUN", e))?;
+            }
+            _ => {}
         }
         rec.resources.retain(|r| r != &res);
         inner.put(rec)?;
@@ -221,6 +291,25 @@ pub(crate) async fn teardown(
         inner.put(rec)?;
     }
     Ok(())
+}
+
+/// Removes a TUN that ADD may have been creating: the link at the recorded
+/// index if it still carries one of the two names ADD gave it, otherwise
+/// the link named `staging`. An interface that was in the sandbox before ADD
+/// has neither the staging name nor the recorded index, so it stays.
+async fn remove_pending_tun(
+    h: &rtnetlink::Handle,
+    staging: &str,
+    ifname: &str,
+    index: Option<u32>,
+) -> std::io::Result<()> {
+    if let Some(i) = index
+        && let Some(name) = netlink::link_name(h, i).await?
+        && (name == staging || name == ifname)
+    {
+        return netlink::delete_link_index(h, i).await;
+    }
+    netlink::delete_link(h, staging).await
 }
 
 /// Restarts a committed attachment's client after a daemon restart. The

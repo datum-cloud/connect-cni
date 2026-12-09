@@ -843,9 +843,15 @@ pub(crate) fn sandbox(rec: &AttachmentRecord, given: Option<&Netns>) -> io::Resu
 
 /// Whether `rec` still records an interface inside its sandbox.
 fn owns_sandbox_links(rec: &AttachmentRecord) -> bool {
-    rec.resources
-        .iter()
-        .any(|r| matches!(r, Resource::PodTun { .. } | Resource::Veth { .. }))
+    rec.resources.iter().any(|r| {
+        matches!(
+            r,
+            Resource::PodTun { .. }
+                | Resource::Veth { .. }
+                | Resource::PendingTun { .. }
+                | Resource::PendingVeth { .. }
+        )
+    })
 }
 
 /// Removes everything `rec` owns, in reverse order of creation: SDK client
@@ -1332,6 +1338,49 @@ mod tests {
 
         assert_ok(del(&daemon).await);
         assert_ok(del(&daemon).await);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_sandbox_keeps_an_interrupted_add_with_a_pending_interface() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        let blocker = dir.path().join("blocker");
+        let path = blocker.join("ns");
+        for (mode, pending) in [
+            (
+                Mode::Attachment,
+                Resource::PendingTun {
+                    staging: crate::journal::staging_ifname(&key()),
+                    ifname: IFNAME.into(),
+                    index: Some(7),
+                },
+            ),
+            (
+                Mode::Node,
+                Resource::PendingVeth {
+                    ifname: IFNAME.into(),
+                    peer: crate::journal::peer_ifname(&key()),
+                },
+            ),
+        ] {
+            std::fs::write(&blocker, "").unwrap();
+            let mut rec = committed(mode, path.to_str().unwrap(), vec![pending.clone()]);
+            rec.phase = Phase::Adding;
+            daemon.inner.put(&rec).unwrap();
+
+            // The interface ADD may have created can't be checked, so the
+            // record that names it stays.
+            daemon.reap().await;
+            let kept = record(&daemon).expect("the interrupted ADD is kept");
+            assert_eq!(kept.resources, vec![pending], "{mode:?}");
+
+            std::fs::remove_file(&blocker).unwrap();
+            daemon.reap().await;
+            assert!(
+                record(&daemon).is_none(),
+                "{mode:?}: the reaper finished it"
+            );
+        }
     }
 
     #[tokio::test]
