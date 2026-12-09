@@ -601,7 +601,23 @@ pub(crate) async fn teardown(
         .store
         .tunnel(&tkey)
         .map_err(|e| internal("read the journal", e))?;
-    let rns = t.as_ref().and_then(|t| Netns::open(&t.netns_path).ok());
+    // A routing namespace that can't be checked is not taken as gone while
+    // the record still owns something in it: fail and keep it for a retry.
+    let rns = match t.as_ref().map(|t| netns::open_existing(&t.netns_path)) {
+        None => None,
+        Some(Ok(rns)) => rns,
+        Some(Err(e))
+            if rec.resources.iter().any(|r| {
+                matches!(r, Resource::MemberForwarding { .. } | Resource::Veth { .. })
+            }) =>
+        {
+            return Err(internal("open the routing namespace", e));
+        }
+        Some(Err(e)) => {
+            warn!(key = %rec.key, error = %e, "cannot open the routing namespace; nothing in it remains to remove");
+            None
+        }
+    };
     for res in rec.resources.clone().into_iter().rev() {
         match &res {
             Resource::MemberForwarding { address, peer } => {
