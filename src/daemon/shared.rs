@@ -480,6 +480,34 @@ pub(crate) async fn add(
     })
 }
 
+/// What is wrong with a shared tunnel's outbound path in its routing
+/// namespace: the TUN `tun`, given as its index and whether it is up, must
+/// exist and be up, and carry connect-cni's route to each of `want`.
+fn outbound_problems(
+    tun: &str,
+    link: Option<(u32, bool)>,
+    want: &[Ipv6Net],
+    have: &[netlink::RouteEntry],
+) -> Vec<String> {
+    let mut p = Vec::new();
+    match link {
+        None => p.push(format!("routing-namespace TUN {tun} is missing")),
+        Some((_, false)) => p.push(format!("routing-namespace TUN {tun} is down")),
+        Some((_, true)) => {}
+    }
+    let index = link.map(|(i, _)| i);
+    for dst in want {
+        if index.is_none()
+            || !have
+                .iter()
+                .any(|r| r.ours && r.dst == *dst && r.oif == index)
+        {
+            p.push(format!("outbound route {dst} via {tun} is missing"));
+        }
+    }
+    p
+}
+
 pub(crate) async fn check(
     inner: &Arc<Inner>,
     rec: &AttachmentRecord,
@@ -549,17 +577,27 @@ pub(crate) async fn check(
         .map_err(|e| internal("inspect the sandbox", e))?;
     let peer = peer_name(&rec.key);
     let want_rules = member_rules(&peer, address, prefix, t.profile.local_forwarding);
+    let (tun_name, want_routes) = (t.tun.clone(), t.routes.clone());
     let rns = Netns::open(&t.netns_path).map_err(|e| internal("open the routing namespace", e))?;
     let router_problems = rns
         .run_async(move || async move {
             let h = netlink::connect()?;
-            let mut p = Vec::new();
+            let have_routes = netlink::routes(&h).await?;
+            // The outbound path: the TUN, up, carrying every route the
+            // tunnel serves.
+            let tun_link = netlink::link(&h, &tun_name).await?;
+            let mut p = outbound_problems(
+                &tun_name,
+                tun_link.as_ref().map(|l| (l.index, l.up)),
+                &want_routes,
+                &have_routes,
+            );
             let Some(l) = netlink::link(&h, &peer).await? else {
-                return Ok(vec![format!("routing-namespace end {peer} is missing")]);
+                p.push(format!("routing-namespace end {peer} is missing"));
+                return Ok(p);
             };
             let ret = Ipv6Net::new(address, 128).unwrap_or_default();
-            if !netlink::routes(&h)
-                .await?
+            if !have_routes
                 .iter()
                 .any(|r| r.ours && r.dst == ret && r.oif == Some(l.index) && r.via == Some(POD_LL))
             {
