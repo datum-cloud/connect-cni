@@ -209,6 +209,109 @@ async fn a_new_prefix_withdraws_shared_members_and_new_members_use_it() {
     assert_eq!(env.inspect().await["tunnels"], json!([]));
 }
 
+/// The routes a CNI result lists, as strings.
+fn result_routes(r: &Value) -> Vec<String> {
+    r["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["dst"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn newly_advertised_routes_reach_new_shared_members() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new().await;
+    env.profile("sh", "node", |v| {
+        v["routes"]["permitted"] = json!(["2001:db8::/32"])
+    });
+    let p = env
+        .connector("sh", "c0", "2001:db8:20::/96", &["2001:db8:ff::/48"])
+        .await;
+    let _d = env.start_daemon();
+    let tunnel_routes = || async {
+        env.inspect().await["tunnels"][0]["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let (a, b, c, d) = (
+        env.sandbox("a").await,
+        env.sandbox("b").await,
+        env.sandbox("c").await,
+        env.sandbox("d").await,
+    );
+    let ra = env.add("n", "sh", "ctr-a", &a).await;
+    assert_eq!(result_routes(ra.ok()), ["2001:db8:ff::/48"]);
+
+    // Addition: the provider advertises a second permitted route.
+    p.advertise(vec![
+        "2001:db8:fe::/48".parse().unwrap(),
+        "2001:db8:ff::/48".parse().unwrap(),
+    ]);
+    env.eventually(10, "added route installed", || async {
+        tunnel_routes().await == ["2001:db8:fe::/48", "2001:db8:ff::/48"]
+    })
+    .await;
+    // The existing member's committed result is unchanged and still holds.
+    env.check("n", "sh", "ctr-a", &a, ra.ok()).await.ok();
+    let rb = env.add("n", "sh", "ctr-b", &b).await;
+    assert_eq!(
+        result_routes(rb.ok()),
+        ["2001:db8:fe::/48", "2001:db8:ff::/48"]
+    );
+    b.udp_exchange(rb.address(), peer(), b"added".to_vec())
+        .await
+        .unwrap();
+
+    // Replacement: the provider swaps the original route for another.
+    p.advertise(vec![
+        "2001:db8:fe::/48".parse().unwrap(),
+        "2001:db8:fd::/48".parse().unwrap(),
+    ]);
+    env.eventually(10, "replacement installed", || async {
+        tunnel_routes().await == ["2001:db8:fd::/48", "2001:db8:fe::/48"]
+    })
+    .await;
+    let rc = env.add("n", "sh", "ctr-c", &c).await;
+    assert_eq!(
+        result_routes(rc.ok()),
+        ["2001:db8:fd::/48", "2001:db8:fe::/48"]
+    );
+    env.check("n", "sh", "ctr-c", &c, rc.ok()).await.ok();
+
+    // Re-advertisement: the withdrawn route comes back.
+    p.advertise(vec![
+        "2001:db8:fd::/48".parse().unwrap(),
+        "2001:db8:fe::/48".parse().unwrap(),
+        "2001:db8:ff::/48".parse().unwrap(),
+    ]);
+    env.eventually(10, "re-advertised route installed", || async {
+        tunnel_routes().await == ["2001:db8:fd::/48", "2001:db8:fe::/48", "2001:db8:ff::/48"]
+    })
+    .await;
+    // The member that joined before stays as committed.
+    env.check("n", "sh", "ctr-c", &c, rc.ok()).await.ok();
+    let rd = env.add("n", "sh", "ctr-d", &d).await;
+    assert_eq!(
+        result_routes(rd.ok()),
+        ["2001:db8:fd::/48", "2001:db8:fe::/48", "2001:db8:ff::/48"]
+    );
+    d.udp_exchange(rd.address(), peer(), b"back".to_vec())
+        .await
+        .unwrap();
+
+    for (sb, ctr) in [(&a, "ctr-a"), (&b, "ctr-b"), (&c, "ctr-c"), (&d, "ctr-d")] {
+        env.del("n", "sh", ctr, &sb.path_str()).await.ok();
+    }
+    assert_eq!(env.inspect().await["tunnels"], json!([]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revoked_credential_is_terminal() {
     if !common::enabled() {
