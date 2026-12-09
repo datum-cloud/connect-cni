@@ -255,12 +255,22 @@ pub fn remove_persistent(path: &Path) -> io::Result<()> {
 /// workload's namespace no longer exists, and nothing may be changed
 /// through that path.
 pub fn reopen(path: &str, expected: NsId) -> io::Result<Option<Netns>> {
+    match open_existing(path)? {
+        Some(ns) if ns.id()? == expected => Ok(Some(ns)),
+        _ => Ok(None),
+    }
+}
+
+/// Opens the namespace at `path`. `Ok(None)` only when the path is empty,
+/// does not exist or no longer holds a namespace. Any other error, such as
+/// running out of descriptors or permission, says nothing about whether the
+/// namespace exists and is returned.
+pub fn open_existing(path: &str) -> io::Result<Option<Netns>> {
     if path.is_empty() {
         return Ok(None);
     }
     match Netns::open(path) {
-        Ok(ns) if ns.id()? == expected => Ok(Some(ns)),
-        Ok(_) => Ok(None),
+        Ok(ns) => Ok(Some(ns)),
         Err(e)
             if matches!(
                 e.kind(),

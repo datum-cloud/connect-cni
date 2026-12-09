@@ -35,7 +35,7 @@ use tracing::{info, warn};
 
 use crate::cni::{self, CniError, CniResult, Code, Command};
 use crate::ipc::{self, Op, Request, Response};
-use crate::journal::{AttachmentRecord, Health, Phase, Store, attachment_key, now};
+use crate::journal::{AttachmentRecord, Health, Phase, Resource, Store, attachment_key, now};
 use crate::netns::{self, Netns, NsId};
 use crate::profile::{Mode, ProfileSet};
 use crate::tunnel::{EndpointResolver, Sdk};
@@ -94,14 +94,20 @@ pub(crate) struct Live {
 struct Locks(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
 
 impl Locks {
+    fn mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop locks nobody holds or waits for.
+        map.retain(|_, m| Arc::strong_count(m) > 1);
+        map.entry(key.to_owned()).or_default().clone()
+    }
+
     async fn lock(&self, key: &str) -> OwnedMutexGuard<()> {
-        let m = {
-            let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            // Drop locks nobody holds or waits for.
-            map.retain(|_, m| Arc::strong_count(m) > 1);
-            map.entry(key.to_owned()).or_default().clone()
-        };
-        m.lock_owned().await
+        self.mutex(key).lock_owned().await
+    }
+
+    /// The lock on `key`, or `None` while someone else holds it.
+    fn try_lock(&self, key: &str) -> Option<OwnedMutexGuard<()>> {
+        self.mutex(key).try_lock_owned().ok()
     }
 }
 
@@ -123,6 +129,11 @@ impl Inner {
 
     pub(crate) async fn lock_attachment(&self, key: &str) -> OwnedMutexGuard<()> {
         self.attach_locks.lock(key).await
+    }
+
+    /// The attachment lock on `key`, or `None` while an operation holds it.
+    pub(crate) fn try_lock_attachment(&self, key: &str) -> Option<OwnedMutexGuard<()>> {
+        self.attach_locks.try_lock(key)
     }
 
     pub(crate) async fn lock_tunnel(&self, key: &str) -> OwnedMutexGuard<()> {
@@ -665,6 +676,17 @@ impl Daemon {
     /// attachment's connector or shared-tunnel membership. A later DEL finds
     /// no record and succeeds. A namespace that can't be checked, for any
     /// other reason, is left alone.
+    ///
+    /// It also retries every record left in `Adding` or `Deleting`: an ADD
+    /// whose reversal failed, or a DEL, GC or reap whose teardown failed, for
+    /// example on a lease release error. Each pass retries until the
+    /// teardown finishes. This is safe because every operation holds the
+    /// attachment lock from the moment it writes `Adding` or `Deleting` until
+    /// it commits or removes the record. A record in either phase whose lock
+    /// is free is therefore abandoned, and tearing it down is what a retried
+    /// DEL would do. A record whose lock is held belongs to an operation in
+    /// progress and is skipped without waiting, so a slow ADD can't stall the
+    /// pass or startup recovery. The next pass looks at it again.
     pub async fn reap(&self) {
         reap(&self.inner).await;
     }
@@ -769,53 +791,84 @@ pub(crate) async fn reap(inner: &Arc<Inner>) {
             return;
         }
     };
-    for r in records.into_iter().filter(|r| r.phase == Phase::Committed) {
-        if !matches!(netns::reopen(&r.netns_path, r.netns_id), Ok(None)) {
+    let sandbox_gone =
+        |r: &AttachmentRecord| matches!(netns::reopen(&r.netns_path, r.netns_id), Ok(None));
+    for r in records {
+        if r.phase == Phase::Committed && !sandbox_gone(&r) {
             continue;
         }
-        let _guard = inner.lock_attachment(&r.key).await;
-        // Recheck under the lock: a DEL or a replacing ADD may have run.
+        let _guard = if r.phase == Phase::Committed {
+            inner.lock_attachment(&r.key).await
+        } else if let Some(guard) = inner.try_lock_attachment(&r.key) {
+            guard
+        } else {
+            info!(key = %r.key, phase = ?r.phase, "attachment is busy; retrying on the next pass");
+            continue;
+        };
+        // Recheck under the lock: a DEL or a replacing ADD may have run. A
+        // record that is not committed once the lock is free belongs to a
+        // DEL, GC, reap or failed ADD whose teardown stopped on an error,
+        // and is finished here.
         match inner.store.attachment(&r.key) {
             Ok(Some(cur))
-                if cur.phase == Phase::Committed
-                    && cur.netns_id == r.netns_id
-                    && matches!(netns::reopen(&cur.netns_path, cur.netns_id), Ok(None)) => {}
+                if cur.netns_id == r.netns_id
+                    && (cur.phase != Phase::Committed || sandbox_gone(&cur)) =>
+            {
+                if cur.phase == Phase::Committed {
+                    info!(key = %r.key, container = %r.container_id, "sandbox is gone; deleting its attachment");
+                } else {
+                    info!(key = %r.key, container = %r.container_id, phase = ?cur.phase, "retrying an unfinished teardown");
+                }
+            }
             _ => continue,
         }
-        info!(key = %r.key, container = %r.container_id, "sandbox is gone; deleting its attachment");
         if let Err(e) = delete_locked(inner, &r.key, None).await {
             warn!(key = %r.key, error = %e, "reaping failed; will retry");
         }
     }
 }
 
-/// The sandbox namespace of `rec`, if it still exists: `given` when it is
-/// the recorded namespace, otherwise the recorded path, verified.
-pub(crate) fn sandbox(rec: &AttachmentRecord, given: Option<&Netns>) -> Option<Netns> {
+/// The sandbox namespace of `rec`: `given` when it is the recorded
+/// namespace, otherwise the recorded path, verified. `Ok(None)` only when
+/// the namespace is confirmed gone; an error means it could not be checked.
+pub(crate) fn sandbox(rec: &AttachmentRecord, given: Option<&Netns>) -> io::Result<Option<Netns>> {
     if let Some(ns) = given
         && ns.id().ok() == Some(rec.netns_id)
+        && let Ok(ns) = ns.try_clone()
     {
-        return ns.try_clone().ok();
+        return Ok(Some(ns));
     }
-    match netns::reopen(&rec.netns_path, rec.netns_id) {
-        Ok(ns) => ns,
-        Err(e) => {
-            warn!(key = %rec.key, error = %e, "cannot reopen the sandbox; treating it as gone");
-            None
-        }
-    }
+    netns::reopen(&rec.netns_path, rec.netns_id)
+}
+
+/// Whether `rec` still records an interface inside its sandbox.
+fn owns_sandbox_links(rec: &AttachmentRecord) -> bool {
+    rec.resources
+        .iter()
+        .any(|r| matches!(r, Resource::PodTun { .. } | Resource::Veth { .. }))
 }
 
 /// Removes everything `rec` owns, in reverse order of creation: SDK client
 /// or tunnel membership, kernel resources, then the connector lease. Each
 /// step updates the record, so an interrupted teardown resumes where it
 /// stopped.
+///
+/// A sandbox that can't be checked is not taken as gone while the record
+/// still owns an interface in it: the teardown fails and leaves the record,
+/// with its lease, for a retry.
 pub(crate) async fn teardown(
     inner: &Arc<Inner>,
     rec: &mut AttachmentRecord,
     given: Option<&Netns>,
 ) -> Result<(), CniError> {
-    let ns = sandbox(rec, given);
+    let ns = match sandbox(rec, given) {
+        Ok(ns) => ns,
+        Err(e) if owns_sandbox_links(rec) => return Err(internal("reopen the sandbox", e)),
+        Err(e) => {
+            warn!(key = %rec.key, error = %e, "cannot reopen the sandbox; nothing in it remains to remove");
+            None
+        }
+    };
     match rec.mode {
         Mode::Attachment => dedicated::teardown(inner, rec, ns.as_ref()).await,
         Mode::Node => shared::teardown(inner, rec, ns.as_ref()).await,
@@ -1061,6 +1114,281 @@ mod tests {
             }
             std::fs::remove_file(record).unwrap();
         }
+    }
+
+    const NETWORK: &str = "test";
+    const CONTAINER: &str = "ctr";
+    const IFNAME: &str = "net1";
+    const CONNECTOR: &str = "c0";
+
+    fn key() -> String {
+        attachment_key(NETWORK, CONTAINER, IFNAME)
+    }
+
+    /// A committed attachment in `mode` whose sandbox was at `netns_path`.
+    fn committed(mode: Mode, netns_path: &str, resources: Vec<Resource>) -> AttachmentRecord {
+        let profile = crate::profile::tests::example("ded", mode);
+        AttachmentRecord {
+            key: key(),
+            network: NETWORK.into(),
+            container_id: CONTAINER.into(),
+            ifname: IFNAME.into(),
+            phase: Phase::Committed,
+            netns_path: netns_path.into(),
+            netns_id: NsId {
+                dev: 1,
+                ino: 2,
+                cookie: 3,
+            },
+            revision: profile.revision(),
+            mode,
+            profile,
+            connector: None,
+            tunnel: None,
+            address: None,
+            routes: vec![],
+            resources,
+            result: None,
+            health: Health::default(),
+            created: now(),
+        }
+    }
+
+    fn lease_path(daemon: &Daemon) -> PathBuf {
+        daemon.inner.store.leases_dir().join("ded").join(CONNECTOR)
+    }
+
+    fn write_lease(daemon: &Daemon) {
+        let path = lease_path(daemon);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lease = crate::pool::Lease {
+            profile: "ded".into(),
+            connector: CONNECTOR.into(),
+            owner: dedicated::owner(&key()),
+            node: "test".into(),
+            acquired: 0,
+        };
+        std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
+    }
+
+    async fn del(daemon: &Daemon) -> Response {
+        let req = Request {
+            op: Op::Cni(Command::Del),
+            cni_version: cni::CNI_VERSION.into(),
+            network: NETWORK.into(),
+            profile: Some("ded".into()),
+            container_id: CONTAINER.into(),
+            ifname: IFNAME.into(),
+            netns: String::new(),
+            args: Default::default(),
+            prev_result: None,
+            valid_attachments: None,
+            timeout_ms: 0,
+        };
+        daemon.handle(req, None).await
+    }
+
+    fn assert_internal_error(response: Response) {
+        match response {
+            Response::Error { error } => assert_eq!(error.code, Code::Internal),
+            response => panic!("expected the teardown to fail, got {response:?}"),
+        }
+    }
+
+    fn assert_ok(response: Response) {
+        assert!(
+            matches!(response, Response::Ok { output: None }),
+            "expected success, got {response:?}"
+        );
+    }
+
+    fn record(daemon: &Daemon) -> Option<AttachmentRecord> {
+        daemon.inner.store.attachment(&key()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_reaper_retries_a_delete_after_a_lease_release_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        // The sandbox is gone: an empty path is confirmed absence.
+        let mut rec = committed(Mode::Attachment, "", vec![]);
+        rec.connector = Some(CONNECTOR.into());
+        daemon.inner.put(&rec).unwrap();
+        // A lease that can't be read makes the release fail.
+        let lease = lease_path(&daemon);
+        std::fs::create_dir_all(&lease).unwrap();
+
+        assert_internal_error(del(&daemon).await);
+        let rec = record(&daemon).expect("the failed DEL keeps the record");
+        assert_eq!(rec.phase, Phase::Deleting);
+        assert_eq!(rec.connector.as_deref(), Some(CONNECTOR));
+
+        daemon.reap().await;
+        assert!(
+            record(&daemon).is_some(),
+            "the error persists, so does the record"
+        );
+
+        // The release succeeds once the error clears.
+        std::fs::remove_dir(&lease).unwrap();
+        write_lease(&daemon);
+        daemon.reap().await;
+        assert!(record(&daemon).is_none(), "the reaper finished the delete");
+        assert!(!lease.exists(), "the reaper released the lease");
+
+        assert_ok(del(&daemon).await);
+        assert_ok(del(&daemon).await);
+    }
+
+    #[tokio::test]
+    async fn the_reaper_reverses_an_add_whose_reversal_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        let mut rec = committed(
+            Mode::Attachment,
+            "",
+            vec![Resource::PodTun {
+                ifname: IFNAME.into(),
+            }],
+        );
+        rec.phase = Phase::Adding;
+        rec.connector = Some(CONNECTOR.into());
+        daemon.inner.put(&rec).unwrap();
+        write_lease(&daemon);
+
+        daemon.reap().await;
+        assert!(record(&daemon).is_none(), "the reaper reversed the ADD");
+        assert!(
+            !lease_path(&daemon).exists(),
+            "the reaper released the lease"
+        );
+        assert_ok(del(&daemon).await);
+    }
+
+    #[tokio::test]
+    async fn the_reaper_skips_an_unfinished_attachment_while_it_is_busy() {
+        for phase in [Phase::Adding, Phase::Deleting] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = daemon(dir.path());
+            let mut rec = committed(Mode::Attachment, "", vec![]);
+            rec.phase = phase;
+            rec.connector = Some(CONNECTOR.into());
+            daemon.inner.put(&rec).unwrap();
+            write_lease(&daemon);
+
+            // An operation in progress holds the lock; the pass must not
+            // wait for it.
+            let busy = daemon.inner.lock_attachment(&key()).await;
+            tokio::time::timeout(Duration::from_secs(5), daemon.reap())
+                .await
+                .expect("the reaper does not wait for a busy attachment");
+            let kept = record(&daemon).expect("a busy record is left alone");
+            assert_eq!(kept.phase, phase);
+            assert!(lease_path(&daemon).is_file(), "the lease is kept");
+
+            drop(busy);
+            daemon.reap().await;
+            assert!(record(&daemon).is_none(), "the next pass finishes it");
+            assert!(!lease_path(&daemon).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_sandbox_keeps_its_attachment_until_it_can_be_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        // A path under a regular file fails with ENOTDIR: neither present
+        // nor confirmed gone.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let path = blocker.join("ns");
+        let resources = vec![Resource::PodTun {
+            ifname: IFNAME.into(),
+        }];
+        let mut rec = committed(Mode::Attachment, path.to_str().unwrap(), resources.clone());
+        rec.connector = Some(CONNECTOR.into());
+        daemon.inner.put(&rec).unwrap();
+        write_lease(&daemon);
+
+        assert_internal_error(del(&daemon).await);
+        let rec = record(&daemon).expect("the failed DEL keeps the record");
+        assert_eq!(rec.phase, Phase::Deleting);
+        assert_eq!(rec.resources, resources, "the TUN is still recorded");
+        assert_eq!(rec.connector.as_deref(), Some(CONNECTOR));
+        assert!(lease_path(&daemon).is_file(), "the lease is kept");
+
+        daemon.reap().await;
+        assert_eq!(record(&daemon).unwrap().resources, resources);
+        assert!(lease_path(&daemon).is_file());
+
+        // The path is now confirmed gone, and the TUN went with it.
+        std::fs::remove_file(&blocker).unwrap();
+        daemon.reap().await;
+        assert!(record(&daemon).is_none(), "the reaper finished the delete");
+        assert!(
+            !lease_path(&daemon).exists(),
+            "the reaper released the lease"
+        );
+
+        assert_ok(del(&daemon).await);
+        assert_ok(del(&daemon).await);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_routing_namespace_keeps_the_membership_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let profile = crate::profile::tests::example("ded", Mode::Node);
+        let other = attachment_key(NETWORK, "other", IFNAME);
+        let tunnel = crate::journal::TunnelRecord {
+            key: "tunnel".into(),
+            phase: crate::journal::TunnelPhase::Active,
+            revision: profile.revision(),
+            profile,
+            connector: None,
+            netns_path: blocker.join("rns").to_str().unwrap().into(),
+            tun: "tun0".into(),
+            prefix: None,
+            client_address: None,
+            routes: vec![],
+            members: [
+                (key(), "2001:db8::1".parse().unwrap()),
+                (other.clone(), "2001:db8::2".parse().unwrap()),
+            ]
+            .into(),
+            withdrawn: Default::default(),
+            needs_recreate: None,
+        };
+        daemon.inner.store.put_tunnel(&tunnel).unwrap();
+        let resources = vec![Resource::Veth {
+            ifname: IFNAME.into(),
+            peer: "peer0".into(),
+        }];
+        // The sandbox is gone; only the routing namespace can't be checked.
+        let mut rec = committed(Mode::Node, "", resources.clone());
+        rec.tunnel = Some(tunnel.key.clone());
+        daemon.inner.put(&rec).unwrap();
+
+        assert_internal_error(del(&daemon).await);
+        let rec = record(&daemon).expect("the failed DEL keeps the record");
+        assert_eq!(rec.phase, Phase::Deleting);
+        assert_eq!(rec.resources, resources, "the veth is still recorded");
+        let t = daemon.inner.store.tunnel(&tunnel.key).unwrap().unwrap();
+        assert!(t.members.contains_key(&key()), "the membership is kept");
+
+        daemon.reap().await;
+        assert_eq!(record(&daemon).unwrap().resources, resources);
+
+        std::fs::remove_file(&blocker).unwrap();
+        daemon.reap().await;
+        assert!(record(&daemon).is_none(), "the reaper finished the delete");
+        let t = daemon.inner.store.tunnel(&tunnel.key).unwrap().unwrap();
+        assert!(!t.members.contains_key(&key()));
+        assert!(t.members.contains_key(&other));
+
+        assert_ok(del(&daemon).await);
     }
 
     #[tokio::test]
