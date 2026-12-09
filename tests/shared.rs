@@ -222,6 +222,10 @@ async fn prefix_exhaustion_is_reported_cleanly() {
             .len(),
         2
     );
+    // The failed join leaves the populated tunnel and its lease alone.
+    assert_eq!(env.inspect().await["tunnels"][0]["phase"], "active");
+    assert_eq!(env.leases("small"), 1);
+    assert_eq!(env.routing_namespaces(), 1);
     // Existing members still forward.
     let a = env.inspect().await["attachments"][0]["address"]
         .as_str()
@@ -234,6 +238,46 @@ async fn prefix_exhaustion_is_reported_cleanly() {
         &sbs[1]
     };
     which.udp_exchange(a, peer(), b"ok".to_vec()).await.unwrap();
+}
+
+/// An assignment with no member address (a /127 or /128) fails the first
+/// ADD, and that ADD releases the tunnel it started: the client, the routing
+/// namespace and the connector lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_first_join_releases_the_tunnel_it_started() {
+    if !common::enabled() {
+        return;
+    }
+    for (i, prefix) in ["2001:db8:41::/127", "2001:db8:42::/128"]
+        .into_iter()
+        .enumerate()
+    {
+        let env = Env::new().await;
+        env.profile("tiny", "node", |_| {});
+        env.connector("tiny", "c0", prefix, &["2001:db8:ff::/48"])
+            .await;
+        let _d = env.start_daemon();
+        let sb = env.sandbox(&format!("t{i}")).await;
+        let r = env.add("tiny-net", "tiny", "ctr-a", &sb).await;
+        assert_eq!(r.err_code(), 101, "{prefix}: {}", r.out);
+        assert!(
+            r.out["msg"].as_str().unwrap().contains("no address left"),
+            "{prefix}: {}",
+            r.out
+        );
+        assert!(!sb.has_link("net1").await, "{prefix}");
+        assert_eq!(env.records(), 0, "{prefix}");
+        assert_eq!(env.inspect().await["tunnels"], json!([]), "{prefix}");
+        assert_eq!(env.leases("tiny"), 0, "{prefix}");
+        assert_eq!(env.routing_namespaces(), 0, "{prefix}");
+
+        // DEL after the failed ADD has nothing left to release.
+        env.del("tiny-net", "tiny", "ctr-a", &sb.path_str())
+            .await
+            .ok();
+        assert_eq!(env.inspect().await["tunnels"], json!([]), "{prefix}");
+        assert_eq!(env.leases("tiny"), 0, "{prefix}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
