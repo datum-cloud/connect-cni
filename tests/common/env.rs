@@ -426,6 +426,13 @@ impl Env {
             .unwrap_or(0)
     }
 
+    /// The routing namespaces the daemon holds for shared tunnels.
+    pub fn routing_namespaces(&self) -> usize {
+        std::fs::read_dir(self.path("state/netns"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    }
+
     /// The journal's attachment records.
     pub fn records(&self) -> usize {
         std::fs::read_dir(self.path("state/attachments"))

@@ -344,22 +344,16 @@ async fn stop(inner: &Arc<Inner>, mut t: TunnelRecord) -> Result<(), CniError> {
     Ok(())
 }
 
-pub(crate) async fn add(
-    inner: &Arc<Inner>,
-    rec: &mut AttachmentRecord,
-    ns: &Netns,
-    deadline: Duration,
-) -> Result<CniResult, CniError> {
-    let tkey = tunnel_key(&rec.profile.name, &rec.revision);
-    let _tlock = inner.lock_tunnel(&tkey).await;
-    let mut t = ensure(inner, &rec.profile, &tkey, deadline).await?;
+/// The tunnel's prefix and a free member address in it, if the tunnel can
+/// take a new member.
+fn admit(t: &TunnelRecord) -> Result<(Ipv6Net, Ipv6Addr), CniError> {
     if let Some(why) = &t.needs_recreate {
         return Err(CniError::new(Code::TunnelFailed, "shared tunnel failed").with_details(why));
     }
     let prefix = t
         .prefix
         .ok_or_else(|| CniError::new(Code::Internal, "shared tunnel has no prefix"))?;
-    let address = member_address(&t, prefix).ok_or_else(|| {
+    let address = member_address(t, prefix).ok_or_else(|| {
         CniError::new(
             Code::Exhausted,
             format!(
@@ -369,8 +363,47 @@ pub(crate) async fn add(
         )
         .with_details(format!("{} members", t.members.len()))
     })?;
-    t.members.insert(rec.key.clone(), address);
-    put_tunnel(inner, &t)?;
+    Ok((prefix, address))
+}
+
+/// Stops a tunnel that a failed join leaves without members, so its client,
+/// routing namespace and connector lease don't outlive the ADD. A tunnel
+/// with members keeps running.
+async fn release_unused(inner: &Arc<Inner>, t: TunnelRecord) {
+    if !t.members.is_empty() {
+        return;
+    }
+    let tkey = t.key.clone();
+    info!(tkey, "first join failed; stopping the unused shared tunnel");
+    if let Err(e) = stop(inner, t).await {
+        // The record stays Stopping; the next ADD or recovery clears it.
+        warn!(tkey, error = %e, "stopping the unused shared tunnel failed");
+    }
+}
+
+pub(crate) async fn add(
+    inner: &Arc<Inner>,
+    rec: &mut AttachmentRecord,
+    ns: &Netns,
+    deadline: Duration,
+) -> Result<CniResult, CniError> {
+    let tkey = tunnel_key(&rec.profile.name, &rec.revision);
+    let _tlock = inner.lock_tunnel(&tkey).await;
+    let mut t = ensure(inner, &rec.profile, &tkey, deadline).await?;
+    let joined = admit(&t).and_then(|(prefix, address)| {
+        t.members.insert(rec.key.clone(), address);
+        put_tunnel(inner, &t).map(|()| (prefix, address))
+    });
+    let (prefix, address) = match joined {
+        Ok(j) => j,
+        Err(e) => {
+            // The attachment never became a member, so its teardown won't
+            // reach the tunnel: stop it here if nobody else uses it.
+            t.members.remove(&rec.key);
+            release_unused(inner, t).await;
+            return Err(e);
+        }
+    };
     rec.tunnel = Some(tkey.clone());
     rec.address = Some(address);
     inner.put(rec)?;
