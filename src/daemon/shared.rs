@@ -686,7 +686,12 @@ pub(crate) async fn teardown(
         Some(Ok(rns)) => rns,
         Some(Err(e))
             if rec.resources.iter().any(|r| {
-                matches!(r, Resource::MemberForwarding { .. } | Resource::Veth { .. })
+                matches!(
+                    r,
+                    Resource::MemberForwarding { .. }
+                        | Resource::Veth { .. }
+                        | Resource::PendingVeth { .. }
+                )
             }) =>
         {
             return Err(internal("open the routing namespace", e));
