@@ -511,18 +511,10 @@ async fn only_a_forwarding_shared_tunnel_admits_members_or_reports_capacity() {
         .await
         .unwrap();
 
-    // Forwarding on the preferred path again.
-    p.set_h3(H3Mode::Normal);
-    assert!(p.end_session());
-    env.eventually(30, "shared tunnel up", || async {
-        tunnel_state(&env.inspect().await).as_deref() == Some("up")
-    })
-    .await;
-    env.plugin("STATUS", "n", "sh", "", "", "", json!({}))
-        .await
-        .ok();
+    // The pod refused during the outage joins now. (The healthy HTTP/3
+    // case is the first ADD and STATUS above.)
     let rx = env.add("n", "sh", "ctr-x", &x).await;
-    x.udp_exchange(rx.address(), peer(), b"up".to_vec())
+    x.udp_exchange(rx.address(), peer(), b"retry".to_vec())
         .await
         .unwrap();
     env.check("n", "sh", "ctr-a", &a, ra.ok()).await.ok();
