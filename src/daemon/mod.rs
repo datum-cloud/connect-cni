@@ -285,7 +285,7 @@ impl Daemon {
     /// Handles one request.
     pub async fn handle(&self, req: Request, fd: Option<OwnedFd>) -> Response {
         let r = match req.op {
-            Op::Inspect => Ok(Some(self.inspect())),
+            Op::Inspect => self.inspect().map(Some),
             Op::Ping => Ok(None),
             Op::Ready => self.ready().map(|()| None),
             Op::Cni(cmd) => self.cni(cmd, &req, fd).await,
@@ -623,14 +623,20 @@ impl Daemon {
     }
 
     /// Every attachment and tunnel, with the SDK's live state, and never a
-    /// credential.
-    pub fn inspect(&self) -> Value {
+    /// credential. A journal that can't be read is an error, never an empty
+    /// inventory.
+    pub fn inspect(&self) -> Result<Value, CniError> {
         let inner = &self.inner;
-        let live = inner.live();
-        let attachments: Vec<Value> = inner
+        let attachments = inner
             .store
             .attachments()
-            .unwrap_or_default()
+            .map_err(|e| internal("read the attachment journal", e))?;
+        let tunnels = inner
+            .store
+            .tunnels()
+            .map_err(|e| internal("read the tunnel journal", e))?;
+        let live = inner.live();
+        let attachments: Vec<Value> = attachments
             .into_iter()
             .map(|r| {
                 let run = live.attachments.get(&r.key);
@@ -658,10 +664,7 @@ impl Daemon {
                 })
             })
             .collect();
-        let tunnels: Vec<Value> = inner
-            .store
-            .tunnels()
-            .unwrap_or_default()
+        let tunnels: Vec<Value> = tunnels
             .into_iter()
             .map(|t| {
                 let run = live.tunnels.get(&t.key);
@@ -685,7 +688,7 @@ impl Daemon {
                 })
             })
             .collect();
-        json!({"node": inner.cfg.node, "attachments": attachments, "tunnels": tunnels})
+        Ok(json!({"node": inner.cfg.node, "attachments": attachments, "tunnels": tunnels}))
     }
 }
 
@@ -845,6 +848,59 @@ mod tests {
             );
             assert!(lease.is_file());
             assert!(namespace.is_file());
+            std::fs::remove_file(record).unwrap();
+        }
+    }
+
+    fn inspect_request() -> Request {
+        Request {
+            op: Op::Inspect,
+            cni_version: cni::CNI_VERSION.into(),
+            network: String::new(),
+            profile: None,
+            container_id: String::new(),
+            ifname: String::new(),
+            netns: String::new(),
+            args: Default::default(),
+            prev_result: None,
+            valid_attachments: None,
+            timeout_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn inspect_reports_an_empty_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        match daemon.handle(inspect_request(), None).await {
+            Response::Ok {
+                output: Some(output),
+            } => {
+                assert_eq!(output["attachments"], json!([]));
+                assert_eq!(output["tunnels"], json!([]));
+            }
+            response => panic!("expected an empty inventory, got {response:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inspect_reports_an_unreadable_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon(dir.path());
+        let store = &daemon.inner.store;
+        for (inventory, what) in [
+            ("attachments", "read the attachment journal"),
+            ("tunnels", "read the tunnel journal"),
+        ] {
+            let record = store.root().join(inventory).join("invalid.json");
+            std::fs::write(&record, "{").unwrap();
+            match daemon.handle(inspect_request(), None).await {
+                Response::Error { error } => {
+                    assert_eq!(error.code, Code::Internal);
+                    assert_eq!(error.msg, what);
+                }
+                response => panic!("expected an inventory error, got {response:?}"),
+            }
             std::fs::remove_file(record).unwrap();
         }
     }

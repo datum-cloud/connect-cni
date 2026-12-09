@@ -91,7 +91,9 @@ address, routes, SDK state (`up`, `fallback`, `down`, `revoked`,
 `incompatible`) and statistics, and each shared tunnel with its members,
 prefix and withdrawn members. On Kubernetes, run it in the daemon pod:
 `kubectl -n connect-cni exec ds/connect-cnid -- connect-cni inspect`.
-Credentials never appear in it.
+Credentials never appear in it. If an attachment or tunnel record in the
+journal can't be read, `inspect` fails with an error naming that journal
+instead of printing a partial or empty inventory.
 
 Use `connect-cni ping` to check connectivity to the daemon socket and
 `connect-cni ready` to check node-wide readiness. A ready daemon has
