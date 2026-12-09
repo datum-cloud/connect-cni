@@ -17,12 +17,16 @@ mod recovery;
 mod shared;
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::OwnedMutexGuard;
@@ -107,6 +111,9 @@ pub(crate) struct Inner {
     attach_locks: Locks,
     tunnel_locks: Locks,
     pub(crate) live: Mutex<Live>,
+    /// The exclusive lock on the state directory, held for the daemon's
+    /// lifetime and released by the kernel when the process exits.
+    _owner: Flock<File>,
 }
 
 impl Inner {
@@ -140,6 +147,40 @@ pub(crate) fn internal(what: &str, e: impl std::fmt::Display) -> CniError {
     CniError::new(Code::Internal, what.to_owned()).with_details(e)
 }
 
+/// The file in the state directory whose exclusive lock marks the daemon
+/// that owns the directory.
+const OWNER_LOCK: &str = "daemon.lock";
+
+/// Takes the exclusive, non-blocking lock that makes the calling daemon the
+/// only owner of the state directory `root`. Fails with
+/// [`io::ErrorKind::WouldBlock`] while another daemon holds it. The kernel
+/// drops the lock when its holder exits, however it exits, so a replacement
+/// can always take over.
+fn own_state_dir(root: &Path) -> io::Result<Flock<File>> {
+    let path = root.join(OWNER_LOCK);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)?;
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| {
+        if errno == Errno::EWOULDBLOCK {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "another connect-cnid owns the state directory {} (it holds the lock on {})",
+                    root.display(),
+                    path.display()
+                ),
+            )
+        } else {
+            io::Error::other(format!("cannot lock {}: {errno}", path.display()))
+        }
+    })
+}
+
 /// The daemon.
 #[derive(Clone)]
 pub struct Daemon {
@@ -147,9 +188,12 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// A daemon with `cfg`. Opens the state directory.
+    /// A daemon with `cfg`. Opens the state directory and takes exclusive
+    /// ownership of it, so it fails, before any recovery or socket binding,
+    /// while another daemon owns the same directory.
     pub fn new(cfg: DaemonConfig) -> io::Result<Daemon> {
         let store = Store::open(&cfg.state_dir)?;
+        let owner = own_state_dir(store.root())?;
         Ok(Daemon {
             inner: Arc::new(Inner {
                 cfg,
@@ -157,6 +201,7 @@ impl Daemon {
                 attach_locks: Locks::default(),
                 tunnel_locks: Locks::default(),
                 live: Mutex::new(Live::default()),
+                _owner: owner,
             }),
         })
     }
@@ -784,16 +829,116 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn daemon(path: &std::path::Path) -> Daemon {
-        Daemon::new(DaemonConfig {
+    fn config(path: &std::path::Path) -> DaemonConfig {
+        DaemonConfig {
             state_dir: path.join("state"),
             profile_dir: path.join("profiles"),
             socket: path.join("run/connect-cnid.sock"),
             node: "test".into(),
             reconcile_interval: Duration::from_secs(30),
             endpoint_override: None,
-        })
-        .unwrap()
+        }
+    }
+
+    fn daemon(path: &std::path::Path) -> Daemon {
+        Daemon::new(config(path)).unwrap()
+    }
+
+    /// Set to a directory, makes [`lock_holder`] own `<dir>/state` and wait
+    /// to be killed.
+    const LOCK_HOLDER_ENV: &str = "CONNECT_CNI_TEST_LOCK_HOLDER";
+    const LOCK_HELD: &str = "connect-cni-test-lock-held";
+
+    /// Not a test on its own: the child process of
+    /// [`a_crashed_owner_releases_the_state_directory`].
+    #[test]
+    fn lock_holder() {
+        let Some(dir) = std::env::var_os(LOCK_HOLDER_ENV) else {
+            return;
+        };
+        let _daemon = daemon(std::path::Path::new(&dir));
+        println!("{LOCK_HELD}");
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_daemon_fails_before_recovery_or_binding_and_the_owner_keeps_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = daemon(dir.path());
+        let listener = first.bind().unwrap();
+        let socket = first.inner.cfg.socket.clone();
+        let inode = |p: &std::path::Path| {
+            std::os::unix::fs::MetadataExt::ino(&std::fs::symlink_metadata(p).unwrap())
+        };
+        let before = inode(&socket);
+
+        // Same state directory and socket: refused before a Daemon exists, so
+        // it can neither recover the journal nor replace the socket.
+        let err = Daemon::new(config(dir.path())).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(err.to_string().contains("state directory"), "{err}");
+        // Same state directory, another socket: refused too.
+        let mut other = config(dir.path());
+        other.socket = dir.path().join("run/other.sock");
+        assert_eq!(
+            Daemon::new(other).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!dir.path().join("run/other.sock").exists());
+
+        // The owner's socket is untouched and still accepts connections.
+        assert_eq!(inode(&socket), before);
+        let _client = UnixStream::connect(&socket).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Once the owner is gone, a replacement takes over.
+        drop(listener);
+        drop(first);
+        let replacement = daemon(dir.path());
+        replacement.recover().await.unwrap();
+        drop(replacement.bind().unwrap());
+    }
+
+    #[test]
+    fn a_crashed_owner_releases_the_state_directory() {
+        use std::io::BufRead;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::tests::lock_holder",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(LOCK_HOLDER_ENV, dir.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let held = lines.any(|l| l.is_ok_and(|l| l.contains(LOCK_HELD)));
+        if !held {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the lock holder exited without taking the lock");
+        }
+
+        // Another process owns the directory.
+        assert_eq!(
+            Daemon::new(config(dir.path())).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // SIGKILL runs no cleanup; the kernel still drops the lock.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        daemon(dir.path());
     }
 
     #[tokio::test]

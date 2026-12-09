@@ -262,7 +262,23 @@ impl Env {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                let d = Daemon::new(cfg).unwrap();
+                // A stopped or crashed daemon here is a thread, not a
+                // process: its runtime drops the tasks that keep it, and
+                // with them its lock on the state directory, shortly after
+                // the thread ends. Wait for that, as a replacement process
+                // would wait for the old one to exit.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let d = loop {
+                    match Daemon::new(cfg.clone()) {
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        r => break r.unwrap(),
+                    }
+                };
                 d.recover().await.unwrap();
                 let l = d.bind().unwrap();
                 let _ = ready_tx.send(());

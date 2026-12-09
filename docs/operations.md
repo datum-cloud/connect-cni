@@ -53,12 +53,19 @@ created exclusively, so two attachments never share a connector.
 | `/var/lib/connect-cni/tunnels/` | One record per shared tunnel. |
 | `/var/lib/connect-cni/leases/` | Connector leases. |
 | `/var/lib/connect-cni/netns/` | Bind mounts of shared routing namespaces. |
+| `/var/lib/connect-cni/daemon.lock` | Lock held by the daemon that owns the directory. |
 | `/run/connect-cni/` | The socket. |
 
 Records are written atomically and hold no credentials. The state
 directory must persist across daemon restarts, and on Kubernetes it needs
 `mountPropagation: Bidirectional` so routing namespaces stay mounted on the
 host.
+
+One daemon owns a state directory at a time. On start the daemon takes an
+exclusive lock on `daemon.lock` before it recovers or binds the socket; a
+second daemon given the same directory exits with an error and leaves the
+running daemon and its socket alone. The kernel releases the lock when the
+owner exits or crashes, so a replacement can start right after.
 
 The runtime's sandbox mounts must also be visible to the daemon. Use the
 [Kubernetes mount layout](architecture.md#namespace-mounts-and-privileges)
