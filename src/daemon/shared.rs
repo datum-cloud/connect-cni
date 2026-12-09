@@ -482,26 +482,24 @@ pub(crate) async fn add(
 
 /// What is wrong with a shared tunnel's outbound path in its routing
 /// namespace: the TUN `tun`, given as its index and whether it is up, must
-/// exist and be up, and carry connect-cni's route to each of `want`.
+/// exist and be up, and carry a route to each of `want`. `ours` holds the
+/// destination and output interface of each route connect-cni installed.
 fn outbound_problems(
     tun: &str,
     link: Option<(u32, bool)>,
     want: &[Ipv6Net],
-    have: &[netlink::RouteEntry],
+    ours: &[(Ipv6Net, Option<u32>)],
 ) -> Vec<String> {
+    let Some((index, up)) = link else {
+        // Its routes went with it.
+        return vec![format!("routing-namespace TUN {tun} is missing")];
+    };
     let mut p = Vec::new();
-    match link {
-        None => p.push(format!("routing-namespace TUN {tun} is missing")),
-        Some((_, false)) => p.push(format!("routing-namespace TUN {tun} is down")),
-        Some((_, true)) => {}
+    if !up {
+        p.push(format!("routing-namespace TUN {tun} is down"));
     }
-    let index = link.map(|(i, _)| i);
     for dst in want {
-        if index.is_none()
-            || !have
-                .iter()
-                .any(|r| r.ours && r.dst == *dst && r.oif == index)
-        {
+        if !ours.contains(&(*dst, Some(index))) {
             p.push(format!("outbound route {dst} via {tun} is missing"));
         }
     }
@@ -590,7 +588,11 @@ pub(crate) async fn check(
                 &tun_name,
                 tun_link.as_ref().map(|l| (l.index, l.up)),
                 &want_routes,
-                &have_routes,
+                &have_routes
+                    .iter()
+                    .filter(|r| r.ours)
+                    .map(|r| (r.dst, r.oif))
+                    .collect::<Vec<_>>(),
             );
             let Some(l) = netlink::link(&h, &peer).await? else {
                 p.push(format!("routing-namespace end {peer} is missing"));
@@ -734,4 +736,67 @@ pub(crate) async fn restart(inner: &Arc<Inner>, t: &mut TunnelRecord) -> Result<
 /// Stops a shared tunnel that has no members, for recovery.
 pub(crate) async fn stop_unused(inner: &Arc<Inner>, t: TunnelRecord) -> Result<(), CniError> {
     stop(inner, t).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(s: &str) -> Ipv6Net {
+        s.parse().unwrap()
+    }
+
+    fn want() -> Vec<Ipv6Net> {
+        vec![net("2001:db8:fe::/48"), net("2001:db8:ff::/48")]
+    }
+
+    #[test]
+    fn a_healthy_outbound_path_has_no_problems() {
+        let ours = [
+            (net("2001:db8:fe::/48"), Some(7)),
+            (net("2001:db8:ff::/48"), Some(7)),
+        ];
+        assert!(outbound_problems(TUN, Some((7, true)), &want(), &ours).is_empty());
+    }
+
+    #[test]
+    fn a_missing_tun_is_reported_alone() {
+        assert_eq!(
+            outbound_problems(TUN, None, &want(), &[]),
+            vec!["routing-namespace TUN ctun0 is missing"]
+        );
+    }
+
+    #[test]
+    fn a_down_tun_is_reported() {
+        let ours = [
+            (net("2001:db8:fe::/48"), Some(7)),
+            (net("2001:db8:ff::/48"), Some(7)),
+        ];
+        assert_eq!(
+            outbound_problems(TUN, Some((7, false)), &want(), &ours),
+            vec!["routing-namespace TUN ctun0 is down"]
+        );
+    }
+
+    #[test]
+    fn a_missing_route_is_reported() {
+        let ours = [(net("2001:db8:ff::/48"), Some(7))];
+        assert_eq!(
+            outbound_problems(TUN, Some((7, true)), &want(), &ours),
+            vec!["outbound route 2001:db8:fe::/48 via ctun0 is missing"]
+        );
+    }
+
+    #[test]
+    fn a_route_through_another_interface_does_not_count() {
+        let ours = [
+            (net("2001:db8:fe::/48"), Some(9)),
+            (net("2001:db8:ff::/48"), Some(7)),
+        ];
+        assert_eq!(
+            outbound_problems(TUN, Some((7, true)), &want(), &ours),
+            vec!["outbound route 2001:db8:fe::/48 via ctun0 is missing"]
+        );
+    }
 }
