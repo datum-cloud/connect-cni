@@ -318,6 +318,8 @@ impl Daemon {
             Command::Check => self.check(req, fd).await.map(|()| None),
             Command::Status => self.status(req).await.map(|()| None),
             Command::Gc => self.gc(req).await.map(|()| None),
+            // The plugin answers VERSION itself; this serves direct callers
+            // of the socket with the same answer.
             Command::Version => Ok(Some(cni::version_answer(Some(version)))),
         }
     }
