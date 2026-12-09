@@ -19,6 +19,7 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
+use datum_connect::{Network, State};
 use ipnet::Ipv6Net;
 use tracing::{info, warn};
 
@@ -32,7 +33,7 @@ use crate::pool::Pool;
 use crate::profile::{LocalForwarding, Profile};
 use crate::routes;
 use crate::tun;
-use crate::tunnel::Sdk;
+use crate::tunnel::{self, Sdk};
 
 /// The TUN's name inside a routing namespace.
 pub(crate) const TUN: &str = "ctun0";
@@ -72,6 +73,38 @@ fn member_address(t: &TunnelRecord, prefix: Ipv6Net) -> Option<Ipv6Addr> {
     routes::allocate(prefix, &taken)
 }
 
+/// A running client's state and its current network, if any.
+type Snapshot = (State, Option<Network>);
+
+fn snapshot(inner: &Inner, tkey: &str) -> Option<Snapshot> {
+    inner.live().tunnels.get(tkey).map(|r| {
+        let c = r.sdk.client();
+        (c.state(), c.network())
+    })
+}
+
+/// Why an active shared tunnel can't take a new member, or `None` if it
+/// can. Its client must be running, forwarding (up or on a fallback path),
+/// and holding the assignment the journal records: a client that is
+/// reconnecting, restarting or on a changed assignment the monitor has not
+/// reconciled yet must not hand out addresses.
+fn not_admitting(t: &TunnelRecord, live: Option<&Snapshot>) -> Option<String> {
+    let Some((state, network)) = live else {
+        return Some("shared tunnel is not running".into());
+    };
+    if !tunnel::forwards(*state) {
+        return Some(format!("shared tunnel is {state}"));
+    }
+    match network {
+        Some(n) if t.prefix == Some(n.prefix) && t.client_address == Some(n.address) => None,
+        Some(n) => Some(format!(
+            "shared tunnel assignment changed to {} and is not reconciled yet",
+            n.prefix
+        )),
+        None => Some("shared tunnel has no assignment".into()),
+    }
+}
+
 pub(crate) async fn has_capacity(inner: &Inner, profile: &Profile) -> Result<bool, CniError> {
     let key = tunnel_key(&profile.name, &profile.revision());
     let _guard = inner.lock_tunnel(&key).await;
@@ -81,8 +114,9 @@ pub(crate) async fn has_capacity(inner: &Inner, profile: &Profile) -> Result<boo
         .map_err(|e| internal("read the journal", e))?
         && tunnel.phase == TunnelPhase::Active
     {
-        if inner.live().tunnels.contains_key(&key) {
+        if let Some(live) = snapshot(inner, &key) {
             return Ok(tunnel.needs_recreate.is_none()
+                && not_admitting(&tunnel, Some(&live)).is_none()
                 && tunnel
                     .prefix
                     .and_then(|prefix| member_address(&tunnel, prefix))
@@ -357,10 +391,16 @@ async fn stop(inner: &Arc<Inner>, mut t: TunnelRecord) -> Result<(), CniError> {
 }
 
 /// The tunnel's prefix and a free member address in it, if the tunnel can
-/// take a new member.
-fn admit(t: &TunnelRecord) -> Result<(Ipv6Net, Ipv6Addr), CniError> {
+/// take a new member. `live` is its client's snapshot: the client must be
+/// forwarding on the tunnel's assignment.
+fn admit(t: &TunnelRecord, live: Option<&Snapshot>) -> Result<(Ipv6Net, Ipv6Addr), CniError> {
     if let Some(why) = &t.needs_recreate {
         return Err(CniError::new(Code::TunnelFailed, "shared tunnel failed").with_details(why));
+    }
+    if let Some(why) = not_admitting(t, live) {
+        return Err(
+            CniError::new(Code::TryAgainLater, "shared tunnel is not forwarding").with_details(why),
+        );
     }
     let prefix = t
         .prefix
@@ -402,7 +442,8 @@ pub(crate) async fn add(
     let tkey = tunnel_key(&rec.profile.name, &rec.revision);
     let _tlock = inner.lock_tunnel(&tkey).await;
     let mut t = ensure(inner, &rec.profile, &tkey, deadline).await?;
-    let joined = admit(&t).and_then(|(prefix, address)| {
+    let live = snapshot(inner, &tkey);
+    let joined = admit(&t, live.as_ref()).and_then(|(prefix, address)| {
         t.members.insert(rec.key.clone(), address);
         put_tunnel(inner, &t).map(|()| (prefix, address))
     });
@@ -814,6 +855,8 @@ pub(crate) async fn stop_unused(inner: &Arc<Inner>, t: TunnelRecord) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::Mode;
+    use crate::profile::tests::example;
 
     fn net(s: &str) -> Ipv6Net {
         s.parse().unwrap()
@@ -871,5 +914,92 @@ mod tests {
             outbound_problems(TUN, Some((7, true)), &want(), &ours),
             vec!["outbound route 2001:db8:fe::/48 via ctun0 is missing"]
         );
+    }
+
+    fn active() -> TunnelRecord {
+        let profile = example("sh", Mode::Node);
+        TunnelRecord {
+            key: "sh-rev".into(),
+            phase: TunnelPhase::Active,
+            revision: profile.revision(),
+            profile,
+            connector: Some("c0".into()),
+            netns_path: "/run/netns/test".into(),
+            tun: TUN.into(),
+            prefix: Some(net("2001:db8:20::/96")),
+            client_address: Some("2001:db8:20::1".parse().unwrap()),
+            routes: vec![net("2001:db8:ff::/48")],
+            members: [("a".to_owned(), "2001:db8:20::2".parse().unwrap())].into(),
+            withdrawn: Default::default(),
+            needs_recreate: None,
+        }
+    }
+
+    fn current() -> Network {
+        Network::new(
+            net("2001:db8:20::/96"),
+            "2001:db8:20::1".parse().unwrap(),
+            vec![net("2001:db8:ff::/48")],
+        )
+    }
+
+    #[test]
+    fn a_forwarding_client_on_its_assignment_admits() {
+        let t = active();
+        assert_eq!(not_admitting(&t, Some(&(State::Up, Some(current())))), None);
+        assert_eq!(
+            not_admitting(&t, Some(&(State::Fallback, Some(current())))),
+            None,
+            "a healthy fallback forwards"
+        );
+    }
+
+    #[test]
+    fn a_client_that_is_not_forwarding_does_not_admit() {
+        let t = active();
+        assert_eq!(
+            not_admitting(&t, None).as_deref(),
+            Some("shared tunnel is not running")
+        );
+        // Disconnected: reconnecting after the provider went away. The SDK
+        // reports no network then, but the state alone must decide.
+        for state in [State::Down, State::Connecting] {
+            assert_eq!(
+                not_admitting(&t, Some(&(state, None))),
+                Some(format!("shared tunnel is {state}"))
+            );
+            assert!(not_admitting(&t, Some(&(state, Some(current())))).is_some());
+        }
+        // Restarting: a client started again after a daemon restart and not
+        // up yet.
+        assert!(not_admitting(&t, Some(&(State::Connecting, None))).is_some());
+        for state in [State::Revoked, State::Replaced, State::Incompatible] {
+            assert!(not_admitting(&t, Some(&(state, None))).is_some());
+        }
+    }
+
+    #[test]
+    fn a_forwarding_client_needs_a_current_assignment() {
+        let t = active();
+        assert_eq!(
+            not_admitting(&t, Some(&(State::Up, None))).as_deref(),
+            Some("shared tunnel has no assignment")
+        );
+        let moved = Network::new(
+            net("2001:db8:77::/96"),
+            "2001:db8:77::1".parse().unwrap(),
+            vec![net("2001:db8:ff::/48")],
+        );
+        assert!(
+            not_admitting(&t, Some(&(State::Up, Some(moved))))
+                .unwrap()
+                .contains("not reconciled")
+        );
+        let readdressed = Network::new(
+            net("2001:db8:20::/96"),
+            "2001:db8:20::9".parse().unwrap(),
+            vec![net("2001:db8:ff::/48")],
+        );
+        assert!(not_admitting(&t, Some(&(State::Fallback, Some(readdressed)))).is_some());
     }
 }
