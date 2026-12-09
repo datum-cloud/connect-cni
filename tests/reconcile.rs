@@ -299,3 +299,125 @@ async fn a_burst_of_assignment_changes_converges_from_the_snapshot() {
         104
     );
 }
+
+/// The routing namespace of the only shared tunnel.
+fn routing_namespace(env: &Env) -> connect_cni::netns::Netns {
+    let mut dirs: Vec<_> = std::fs::read_dir(env.path("state/netns"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    connect_cni::netns::Netns::open(dirs.remove(0)).expect("open the routing namespace")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_check_verifies_the_outbound_tunnel_path() {
+    if !common::enabled() {
+        return;
+    }
+    use connect_cni::netlink;
+    const TUN: &str = "ctun0";
+    let env = Env::new().await;
+    env.profile("sh", "node", |v| {
+        v["routes"]["permitted"] = json!(["2001:db8:fe::/48", "2001:db8:ff::/48"]);
+    });
+    env.connector(
+        "sh",
+        "c0",
+        "2001:db8:20::/96",
+        &["2001:db8:fe::/48", "2001:db8:ff::/48"],
+    )
+    .await;
+    let _d = env.start_daemon();
+    let a = env.sandbox("a").await;
+    let r = env.add("n", "sh", "ctr-a", &a).await;
+    let rns = routing_namespace(&env);
+    let degraded = |chk: common::env::Run, want: &str| {
+        assert_eq!(chk.err_code(), 104, "{}", chk.out);
+        let details = chk.out["details"].as_str().unwrap_or_default();
+        assert!(details.contains(want), "want {want:?} in {}", chk.out);
+    };
+
+    // Healthy.
+    env.check("n", "sh", "ctr-a", &a, r.ok()).await.ok();
+
+    // A required outbound route goes missing.
+    let dst: ipnet::Ipv6Net = "2001:db8:fe::/48".parse().unwrap();
+    rns.run_async(move || async move {
+        let h = netlink::connect()?;
+        let l = netlink::link(&h, TUN).await?.expect("TUN");
+        netlink::delete_route(&h, dst, l.index).await
+    })
+    .await
+    .unwrap();
+    degraded(
+        env.check("n", "sh", "ctr-a", &a, r.ok()).await,
+        "outbound route 2001:db8:fe::/48 via ctun0 is missing",
+    );
+
+    // Put back, healthy again.
+    let restore = || async {
+        rns.run_async(|| async {
+            let h = netlink::connect()?;
+            let l = netlink::link(&h, TUN).await?.expect("TUN");
+            netlink::set_up(&h, l.index).await?;
+            for dst in ["2001:db8:fe::/48", "2001:db8:ff::/48"] {
+                let spec = netlink::RouteSpec {
+                    dst: dst.parse().unwrap(),
+                    oif: l.index,
+                    via: None,
+                    src: None,
+                    metric: None,
+                };
+                netlink::add_route(&h, spec).await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    };
+    restore().await;
+    env.check("n", "sh", "ctr-a", &a, r.ok()).await.ok();
+
+    // The routing-namespace TUN goes down.
+    rns.run_async(|| async {
+        let h = netlink::connect()?;
+        let l = netlink::link(&h, TUN).await?.expect("TUN");
+        h.link()
+            .set(
+                rtnetlink::LinkUnspec::new_with_index(l.index)
+                    .down()
+                    .build(),
+            )
+            .execute()
+            .await
+            .map_err(std::io::Error::other)
+    })
+    .await
+    .unwrap();
+    degraded(
+        env.check("n", "sh", "ctr-a", &a, r.ok()).await,
+        "routing-namespace TUN ctun0 is down",
+    );
+    restore().await;
+    env.check("n", "sh", "ctr-a", &a, r.ok()).await.ok();
+
+    // The routing-namespace TUN is gone.
+    rns.run_async(|| async {
+        let h = netlink::connect()?;
+        netlink::delete_link(&h, TUN).await
+    })
+    .await
+    .unwrap();
+    // The client loses its device too and may report that first, so either
+    // reason will do.
+    let chk = env.check("n", "sh", "ctr-a", &a, r.ok()).await;
+    assert_eq!(chk.err_code(), 104, "{}", chk.out);
+    let why = format!("{} {}", chk.out["msg"], chk.out["details"]);
+    assert!(
+        why.contains("routing-namespace TUN ctun0 is missing") || why.contains("shared tunnel is"),
+        "{}",
+        chk.out
+    );
+    env.del("n", "sh", "ctr-a", &a.path_str()).await.ok();
+}
