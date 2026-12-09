@@ -43,8 +43,20 @@ pub(crate) fn owner(tkey: &str) -> String {
     format!("tunnel:{tkey}")
 }
 
-fn peer_name(key: &str) -> String {
+/// The routing-namespace end of a member's veth.
+pub(crate) fn peer_name(key: &str) -> String {
     format!("cc{}", &key[..12])
+}
+
+/// Why the assignment `prefix`, with the client's own `client_address`,
+/// can't carry a member at `addr`, if it can't.
+pub(crate) fn displaced(
+    prefix: Ipv6Net,
+    client_address: Option<Ipv6Addr>,
+    addr: Ipv6Addr,
+) -> Option<String> {
+    (!routes::is_member_address(prefix, addr) || Some(addr) == client_address)
+        .then(|| format!("member address {addr} is outside the new assignment {prefix}"))
 }
 
 fn pool(inner: &Inner, profile: &Profile) -> Pool {
@@ -500,6 +512,16 @@ pub(crate) async fn check(
     if let Some(why) = t.withdrawn.get(&rec.key).or(t.needs_recreate.as_ref()) {
         return Err(
             CniError::new(Code::Degraded, "attachment must be recreated").with_details(why),
+        );
+    }
+    if let Some(why) = t
+        .prefix
+        .and_then(|p| displaced(p, t.client_address, address))
+    {
+        // Withdrawing its forwarding failed and is being retried.
+        return Err(
+            CniError::new(Code::Degraded, "attachment must be recreated")
+                .with_details(format!("{why}; withdrawing its forwarding is pending")),
         );
     }
     if t.members.get(&rec.key) != Some(&address) {

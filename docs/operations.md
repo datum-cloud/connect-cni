@@ -121,7 +121,11 @@ client address or withdraws a route the attachment's result lists, the
 daemon removes the affected routes and marks the attachment
 `needsRecreate`. CHECK then fails with code 104, and the runtime or an
 operator recreates the pod. Shared members whose address falls outside a
-new prefix are marked the same way; new members use the new prefix.
+new prefix are marked the same way; new members use the new prefix. The
+daemon brings such a member's veth down before it removes the member's
+rules, and leaves members the new prefix still carries alone. If removal
+fails, the member stays pending, CHECK fails with code 104, and the next
+reconcile retries it.
 
 **Revoked or incompatible.** Terminal. The attachment, or every member of a
 shared tunnel, is marked for recreation, and a failed shared tunnel takes no

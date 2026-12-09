@@ -14,6 +14,8 @@
 //! CHECK then fails and diagnostics say why. A terminal state (revoked,
 //! replaced, incompatible) marks every attachment on the client.
 
+use std::collections::BTreeMap;
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use datum_connect::{Events, Network, State};
@@ -23,6 +25,7 @@ use tracing::{info, warn};
 
 use super::Inner;
 use super::podnet;
+use super::shared;
 use crate::journal::{Phase, TunnelPhase};
 use crate::netlink;
 use crate::netns::{self, Netns};
@@ -214,26 +217,19 @@ async fn reconcile_tunnel(inner: &Arc<Inner>, tkey: &str, n: &Network) {
     }
     let mut changed = false;
 
-    // Members the new assignment can't carry.
+    // Members the new assignment can't carry. A member whose withdrawal
+    // failed stays pending and is retried on the next pass.
     if t.prefix != Some(n.prefix) || t.client_address != Some(n.address) {
         info!(tkey, old = ?t.prefix, new = %n.prefix, "shared tunnel assignment changed");
-        for (key, addr) in t.members.clone() {
-            if t.withdrawn.contains_key(&key) {
-                continue;
-            }
-            if !routes::is_member_address(n.prefix, addr) || addr == n.address {
-                let why = format!(
-                    "member address {addr} is outside the new assignment {}",
-                    n.prefix
-                );
-                withdraw_member(&t.netns_path, &key, addr).await;
-                t.withdrawn.insert(key, why);
-            }
-        }
         t.prefix = Some(n.prefix);
         t.client_address = Some(n.address);
         changed = true;
     }
+    let mut dp = RoutingNs(&t.netns_path);
+    let done =
+        withdraw_displaced(&mut dp, &t.members, &t.withdrawn, n.prefix, Some(n.address)).await;
+    changed |= !done.is_empty();
+    t.withdrawn.extend(done);
 
     // Routes the provider no longer advertises.
     let wanted = routes::effective(&n.routes, &t.profile.routes);
@@ -263,26 +259,119 @@ async fn reconcile_tunnel(inner: &Arc<Inner>, tkey: &str, n: &Network) {
     }
 }
 
-/// Removes a member's return route and source rules in the routing
-/// namespace, so nothing is forwarded to or from its address.
-async fn withdraw_member(netns_path: &str, key: &str, addr: std::net::Ipv6Addr) {
-    let Ok(rns) = Netns::open(netns_path) else {
-        return;
-    };
-    let peer = format!("cc{}", &key[..12]);
-    let r = rns
-        .run_async(move || async move {
-            let h = netlink::connect()?;
-            netlink::delete_rules(&h, &peer).await?;
-            if let Some(l) = netlink::link(&h, &peer).await? {
-                netlink::delete_route(&h, Ipv6Net::new(addr, 128).unwrap_or_default(), l.index)
-                    .await?;
-            }
-            Ok(())
+/// Members of a shared tunnel that the assignment `prefix` (with the
+/// client's own `client_address`) can't carry and that aren't withdrawn yet,
+/// with why.
+fn pending_withdrawals(
+    members: &BTreeMap<String, Ipv6Addr>,
+    withdrawn: &BTreeMap<String, String>,
+    prefix: Ipv6Net,
+    client_address: Option<Ipv6Addr>,
+) -> Vec<(String, Ipv6Addr, String)> {
+    members
+        .iter()
+        .filter(|(k, _)| !withdrawn.contains_key(*k))
+        .filter_map(|(k, a)| {
+            shared::displaced(prefix, client_address, *a).map(|why| (k.clone(), *a, why))
         })
-        .await;
-    if let Err(e) = r {
-        warn!(key, error = %e, "withdrawing a member failed");
+        .collect()
+}
+
+/// Withdraws every pending member and returns those it withdrew, with why.
+/// A member whose withdrawal fails is left out, so it stays pending; the
+/// others, and members the assignment still carries, are untouched.
+async fn withdraw_displaced(
+    dp: &mut impl MemberDataplane,
+    members: &BTreeMap<String, Ipv6Addr>,
+    withdrawn: &BTreeMap<String, String>,
+    prefix: Ipv6Net,
+    client_address: Option<Ipv6Addr>,
+) -> BTreeMap<String, String> {
+    let mut done = BTreeMap::new();
+    for (key, addr, why) in pending_withdrawals(members, withdrawn, prefix, client_address) {
+        match withdraw_member(dp, &shared::peer_name(&key), addr).await {
+            Ok(()) => {
+                done.insert(key, why);
+            }
+            Err(e) => warn!(key, error = %e, "withdrawing a member failed; will retry"),
+        }
+    }
+    done
+}
+
+/// The kernel steps that withdraw a shared member, in its tunnel's routing
+/// namespace.
+trait MemberDataplane {
+    /// Stops the member's veth end from forwarding anything. A missing
+    /// link already forwards nothing.
+    async fn disable(&mut self, peer: &str) -> std::io::Result<()>;
+    /// Removes the member's return route.
+    async fn remove_return_route(&mut self, peer: &str, addr: Ipv6Addr) -> std::io::Result<()>;
+    /// Removes the policy rules that restrict what the member may send.
+    async fn remove_restrictions(&mut self, peer: &str) -> std::io::Result<()>;
+}
+
+/// Withdraws one member. Its veth stops forwarding before the rules that
+/// restrict its traffic go, so it is never up and unrestricted; if
+/// disabling fails, nothing else is removed.
+async fn withdraw_member(
+    dp: &mut impl MemberDataplane,
+    peer: &str,
+    addr: Ipv6Addr,
+) -> std::io::Result<()> {
+    dp.disable(peer).await?;
+    dp.remove_return_route(peer, addr).await?;
+    dp.remove_restrictions(peer).await
+}
+
+/// The real dataplane: a shared tunnel's routing namespace.
+struct RoutingNs<'a>(&'a str);
+
+impl RoutingNs<'_> {
+    async fn run<F, Fut>(&self, f: F) -> std::io::Result<()>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = std::io::Result<()>>,
+    {
+        Netns::open(self.0)?.run_async(f).await
+    }
+}
+
+impl MemberDataplane for RoutingNs<'_> {
+    async fn disable(&mut self, peer: &str) -> std::io::Result<()> {
+        let peer = peer.to_owned();
+        self.run(move || async move {
+            let h = netlink::connect()?;
+            match netlink::link(&h, &peer).await? {
+                Some(l) => netlink::set_down(&h, l.index).await,
+                None => Ok(()),
+            }
+        })
+        .await
+    }
+
+    async fn remove_return_route(&mut self, peer: &str, addr: Ipv6Addr) -> std::io::Result<()> {
+        let peer = peer.to_owned();
+        self.run(move || async move {
+            let h = netlink::connect()?;
+            match netlink::link(&h, &peer).await? {
+                Some(l) => {
+                    netlink::delete_route(&h, Ipv6Net::new(addr, 128).unwrap_or_default(), l.index)
+                        .await
+                }
+                None => Ok(()),
+            }
+        })
+        .await
+    }
+
+    async fn remove_restrictions(&mut self, peer: &str) -> std::io::Result<()> {
+        let peer = peer.to_owned();
+        self.run(move || async move {
+            let h = netlink::connect()?;
+            netlink::delete_rules(&h, &peer).await
+        })
+        .await
     }
 }
 
@@ -301,5 +390,134 @@ mod tests {
             ),
             vec![n("2001:db8:fe::/48")]
         );
+    }
+
+    /// Records the kernel steps in order and fails those listed.
+    #[derive(Default)]
+    struct Fake {
+        steps: Vec<String>,
+        fail: Vec<String>,
+    }
+
+    impl Fake {
+        fn step(&mut self, s: String) -> std::io::Result<()> {
+            if self.fail.contains(&s) {
+                return Err(std::io::Error::other(format!("{s} failed")));
+            }
+            self.steps.push(s);
+            Ok(())
+        }
+    }
+
+    impl MemberDataplane for Fake {
+        async fn disable(&mut self, peer: &str) -> std::io::Result<()> {
+            self.step(format!("disable {peer}"))
+        }
+        async fn remove_return_route(&mut self, peer: &str, _: Ipv6Addr) -> std::io::Result<()> {
+            self.step(format!("route {peer}"))
+        }
+        async fn remove_restrictions(&mut self, peer: &str) -> std::io::Result<()> {
+            self.step(format!("rules {peer}"))
+        }
+    }
+
+    // Keys are hashes in practice; the peer name takes their first 12
+    // characters.
+    const KEEP: &str = "keep00000000-key";
+    const MOVE: &str = "move00000000-key";
+    const FAIL: &str = "fail00000000-key";
+
+    fn members() -> BTreeMap<String, Ipv6Addr> {
+        [
+            (KEEP, "2001:db8:1::10"),
+            (MOVE, "2001:db8:2::10"),
+            (FAIL, "2001:db8:2::11"),
+        ]
+        .into_iter()
+        .map(|(k, a)| (k.to_owned(), a.parse().unwrap()))
+        .collect()
+    }
+
+    fn new_prefix() -> Ipv6Net {
+        "2001:db8:1::/96".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn forwarding_is_disabled_before_restrictions_are_removed() {
+        let mut dp = Fake::default();
+        withdraw_member(&mut dp, "ccpeer", "2001:db8::10".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dp.steps, ["disable ccpeer", "route ccpeer", "rules ccpeer"]);
+    }
+
+    #[tokio::test]
+    async fn restrictions_stay_when_forwarding_cant_be_disabled() {
+        let mut dp = Fake {
+            fail: vec!["disable ccpeer".into()],
+            ..Default::default()
+        };
+        withdraw_member(&mut dp, "ccpeer", "2001:db8::10".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(dp.steps.is_empty(), "{:?}", dp.steps);
+    }
+
+    #[tokio::test]
+    async fn failed_cleanup_stays_pending_and_is_retried() {
+        let members = members();
+        let mut withdrawn = BTreeMap::new();
+        let fail_peer = shared::peer_name(FAIL);
+        let mut dp = Fake {
+            fail: vec![format!("rules {fail_peer}")],
+            ..Default::default()
+        };
+        let done = withdraw_displaced(&mut dp, &members, &withdrawn, new_prefix(), None).await;
+        assert_eq!(done.keys().collect::<Vec<_>>(), [MOVE]);
+        // Forwarding was disabled even though removing its rules failed.
+        assert!(dp.steps.contains(&format!("disable {fail_peer}")));
+        withdrawn.extend(done);
+
+        let pending = pending_withdrawals(&members, &withdrawn, new_prefix(), None);
+        assert_eq!(
+            pending.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+            [FAIL]
+        );
+
+        // The next pass retries only the pending member.
+        let mut dp = Fake::default();
+        let done = withdraw_displaced(&mut dp, &members, &withdrawn, new_prefix(), None).await;
+        assert_eq!(done.keys().collect::<Vec<_>>(), [FAIL]);
+        assert!(done[FAIL].contains("outside the new assignment"));
+        assert!(
+            dp.steps.iter().all(|s| s.ends_with(&fail_peer)),
+            "{:?}",
+            dp.steps
+        );
+        withdrawn.extend(done);
+        assert!(pending_withdrawals(&members, &withdrawn, new_prefix(), None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unaffected_members_keep_their_forwarding() {
+        let members = members();
+        let mut dp = Fake::default();
+        let done =
+            withdraw_displaced(&mut dp, &members, &BTreeMap::new(), new_prefix(), None).await;
+        assert!(!done.contains_key(KEEP));
+        let keep_peer = shared::peer_name(KEEP);
+        assert!(
+            dp.steps.iter().all(|s| !s.ends_with(&keep_peer)),
+            "{:?}",
+            dp.steps
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_on_the_client_address_is_withdrawn() {
+        let members = members();
+        let client = members[KEEP];
+        let pending = pending_withdrawals(&members, &BTreeMap::new(), new_prefix(), Some(client));
+        assert!(pending.iter().any(|p| p.0 == KEEP));
     }
 }
