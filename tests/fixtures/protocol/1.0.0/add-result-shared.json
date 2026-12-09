@@ -1,0 +1,25 @@
+{
+  "cniVersion": "1.0.0",
+  "interfaces": [
+    {
+      "name": "net1",
+      "mac": "02:00:5e:00:53:01",
+      "mtu": 1280,
+      "sandbox": "/var/run/netns/example"
+    }
+  ],
+  "ips": [
+    {
+      "address": "2001:db8:20::2/128",
+      "interface": 0,
+      "gateway": "fe80::1"
+    }
+  ],
+  "routes": [
+    {
+      "dst": "2001:db8:ff::/48",
+      "gw": "fe80::1"
+    }
+  ],
+  "dns": {}
+}

@@ -148,7 +148,7 @@ pub(crate) async fn add(
             .into_iter()
             .map(|dst| Route { dst, gw: None })
             .collect(),
-        dns: serde_json::Value::Null,
+        dns: Default::default(),
     })
 }
 

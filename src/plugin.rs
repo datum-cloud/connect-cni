@@ -61,7 +61,7 @@ pub fn run(env: impl Fn(&str) -> Option<String>, stdin: &mut dyn Read) -> Outcom
     }
     if cmd == Command::Version {
         return Outcome {
-            stdout: Some(cni::version_json()),
+            stdout: Some(cni::version_json(&input)),
             code: 0,
         };
     }
@@ -195,6 +195,13 @@ mod tests {
         let o = run_with(&[("CNI_COMMAND", "VERSION")], r#"{"cniVersion":"1.1.0"}"#);
         assert_eq!(o.code, 0);
         assert_eq!(o.stdout.unwrap()["supportedVersions"][1], "1.1.0");
+        let o = run_with(&[("CNI_COMMAND", "VERSION")], r#"{"cniVersion":"1.0.0"}"#);
+        let out = o.stdout.unwrap();
+        assert_eq!(out["cniVersion"], "1.0.0");
+        assert_eq!(
+            out["supportedVersions"],
+            serde_json::json!(["1.0.0", "1.1.0"])
+        );
     }
 
     #[test]

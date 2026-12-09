@@ -380,11 +380,13 @@ pub(crate) async fn add(
     let rns_fd = rns
         .try_clone()
         .map_err(|e| internal("open the routing namespace", e))?;
-    {
+    // The pod end's hardware address goes in the result.
+    let mac = {
         let (ifname, peer) = (rec.ifname.clone(), peer.clone());
         ns.run_async(move || async move {
             let h = netlink::connect()?;
-            netlink::add_veth(&h, &ifname, &peer, rns_fd.as_raw_fd()).await
+            netlink::add_veth(&h, &ifname, &peer, rns_fd.as_raw_fd()).await?;
+            Ok(netlink::link(&h, &ifname).await?.and_then(|l| l.mac))
         })
         .await
         .map_err(|e| match e.raw_os_error() {
@@ -393,8 +395,8 @@ pub(crate) async fn add(
                 format!("interface {} already exists in the sandbox", rec.ifname),
             ),
             _ => internal("create the veth", e),
-        })?;
-    }
+        })?
+    };
     rec.resources.push(Resource::Veth {
         ifname: rec.ifname.clone(),
         peer: peer.clone(),
@@ -460,7 +462,7 @@ pub(crate) async fn add(
         cni_version: crate::cni::CNI_VERSION.into(),
         interfaces: vec![Interface {
             name: rec.ifname.clone(),
-            mac: None,
+            mac,
             mtu: Some(MTU),
             sandbox: Some(rec.netns_path.clone()),
         }],
@@ -476,7 +478,7 @@ pub(crate) async fn add(
                 gw: Some(ROUTER_LL),
             })
             .collect(),
-        dns: serde_json::Value::Null,
+        dns: Default::default(),
     })
 }
 

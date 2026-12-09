@@ -38,6 +38,9 @@ async fn two_pods_get_their_own_connectors_and_survive_each_other() {
     assert_eq!(ra.ok()["interfaces"][0]["sandbox"], a.path_str());
     assert_eq!(ra.ok()["routes"], json!([{"dst": "2001:db8:ff::/48"}]));
     assert_eq!(ra.ok()["cniVersion"], "1.1.0");
+    // A TUN has no hardware address, and connect-cni sets no DNS.
+    assert!(ra.ok()["interfaces"][0].get("mac").is_none());
+    assert_eq!(ra.ok()["dns"], json!({}));
 
     let inspect = env.inspect().await;
     let connectors: Vec<_> = inspect["attachments"]
