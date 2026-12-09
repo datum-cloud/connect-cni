@@ -246,11 +246,13 @@ async fn reconcile_tunnel(inner: &Arc<Inner>, tkey: &str, n: &Network) {
                 .await;
         }
         let why = format!("provider withdrew {}", list(&gone));
-        for key in t.members.keys() {
-            t.withdrawn
-                .entry(key.clone())
-                .or_insert_with(|| why.clone());
-        }
+        mark_carried(
+            &t.members,
+            &mut t.withdrawn,
+            n.prefix,
+            Some(n.address),
+            &why,
+        );
         t.routes.retain(|r| !gone.contains(r));
         changed = true;
     }
@@ -275,6 +277,25 @@ fn pending_withdrawals(
             shared::displaced(prefix, client_address, *a).map(|why| (k.clone(), *a, why))
         })
         .collect()
+}
+
+/// Marks every member the assignment still carries as withdrawn, with
+/// `why`, unless it already is. A member still pending withdrawal is left
+/// out, so recording it can't hide a failed withdrawal from the retry.
+fn mark_carried(
+    members: &BTreeMap<String, Ipv6Addr>,
+    withdrawn: &mut BTreeMap<String, String>,
+    prefix: Ipv6Net,
+    client_address: Option<Ipv6Addr>,
+    why: &str,
+) {
+    for (key, addr) in members {
+        if shared::displaced(prefix, client_address, *addr).is_none() {
+            withdrawn
+                .entry(key.clone())
+                .or_insert_with(|| why.to_owned());
+        }
+    }
 }
 
 /// Withdraws every pending member and returns those it withdrew, with why.
@@ -519,5 +540,42 @@ mod tests {
         let client = members[KEEP];
         let pending = pending_withdrawals(&members, &BTreeMap::new(), new_prefix(), Some(client));
         assert!(pending.iter().any(|p| p.0 == KEEP));
+    }
+
+    #[tokio::test]
+    async fn a_route_withdrawal_does_not_hide_a_failed_member_withdrawal() {
+        let members = members();
+        let fail_peer = shared::peer_name(FAIL);
+        let mut dp = Fake {
+            fail: vec![format!("disable {fail_peer}")],
+            ..Default::default()
+        };
+        let mut withdrawn =
+            withdraw_displaced(&mut dp, &members, &BTreeMap::new(), new_prefix(), None).await;
+        // The provider withdraws a route in the same pass.
+        mark_carried(
+            &members,
+            &mut withdrawn,
+            new_prefix(),
+            None,
+            "provider withdrew",
+        );
+        assert_eq!(withdrawn[KEEP], "provider withdrew");
+        assert!(withdrawn[MOVE].contains("outside the new assignment"));
+        assert!(!withdrawn.contains_key(FAIL));
+        let pending = pending_withdrawals(&members, &withdrawn, new_prefix(), None);
+        assert_eq!(
+            pending.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+            [FAIL]
+        );
+    }
+
+    #[test]
+    fn a_member_outside_the_assignment_is_displaced() {
+        let prefix = new_prefix();
+        let inside: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
+        assert!(shared::displaced(prefix, None, inside).is_none());
+        assert!(shared::displaced(prefix, Some(inside), inside).is_some());
+        assert!(shared::displaced(prefix, None, "2001:db8:2::10".parse().unwrap()).is_some());
     }
 }
