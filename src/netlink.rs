@@ -124,6 +124,15 @@ pub async fn set_up(h: &Handle, index: u32) -> std::io::Result<()> {
         .map_err(|e| io("bring link up", e))
 }
 
+/// Brings a link down, so it neither sends nor receives.
+pub async fn set_down(h: &Handle, index: u32) -> std::io::Result<()> {
+    h.link()
+        .set(LinkUnspec::new_with_index(index).down().build())
+        .execute()
+        .await
+        .map_err(|e| io("bring link down", e))
+}
+
 /// Deletes the link named `name`. A missing link is not an error.
 pub async fn delete_link(h: &Handle, name: &str) -> std::io::Result<()> {
     let Some(l) = link(h, name).await? else {
