@@ -11,8 +11,11 @@
 //! nothing. When a new prefix excludes a member's address, the address
 //! moves, or the provider withdraws a route a result lists, the affected
 //! forwarding is withdrawn and the attachment is marked for recreation:
-//! CHECK then fails and diagnostics say why. A terminal state (revoked,
-//! replaced, incompatible) marks every attachment on the client.
+//! CHECK then fails and diagnostics say why. A route the provider newly
+//! advertises is installed on an active shared tunnel, so members that join
+//! later receive it; existing members' results don't change. A terminal
+//! state (revoked, replaced, incompatible) marks every attachment on the
+//! client.
 
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
@@ -145,6 +148,56 @@ fn withdrawn(committed: &[Ipv6Net], wanted: &[Ipv6Net]) -> Vec<Ipv6Net> {
         .collect()
 }
 
+/// Routes in `wanted` that `installed` doesn't list. `wanted` comes from
+/// [`routes::effective`], so it holds no route another one covers.
+fn advertised(installed: &[Ipv6Net], wanted: &[Ipv6Net]) -> Vec<Ipv6Net> {
+    wanted
+        .iter()
+        .filter(|w| !installed.contains(w))
+        .copied()
+        .collect()
+}
+
+/// Installs `dsts` toward the TUN in a shared tunnel's routing namespace
+/// and returns those it installed. A route that fails stays out, so the
+/// next reconcile retries it.
+async fn install_tun_routes(netns_path: &str, dsts: Vec<Ipv6Net>) -> Vec<Ipv6Net> {
+    let rns = match Netns::open(netns_path) {
+        Ok(rns) => rns,
+        Err(e) => {
+            warn!(error = %e, "opening the routing namespace failed");
+            return vec![];
+        }
+    };
+    let r = rns
+        .run_async(move || async move {
+            let h = netlink::connect()?;
+            let l = netlink::link(&h, super::shared::TUN)
+                .await?
+                .ok_or_else(|| std::io::Error::other("TUN vanished"))?;
+            let mut done = Vec::new();
+            for dst in dsts {
+                let spec = netlink::RouteSpec {
+                    dst,
+                    oif: l.index,
+                    via: None,
+                    src: None,
+                    metric: None,
+                };
+                match netlink::add_route(&h, spec).await {
+                    Ok(()) => done.push(dst),
+                    Err(e) => warn!(%dst, error = %e, "installing a route failed; will retry"),
+                }
+            }
+            Ok(done)
+        })
+        .await;
+    r.unwrap_or_else(|e| {
+        warn!(error = %e, "installing routes failed; will retry");
+        vec![]
+    })
+}
+
 async fn reconcile(inner: &Arc<Inner>, t: Target<'_>, n: &Network) {
     match t {
         Target::Attachment(key) => reconcile_attachment(inner, key, n).await,
@@ -255,6 +308,19 @@ async fn reconcile_tunnel(inner: &Arc<Inner>, tkey: &str, n: &Network) {
         );
         t.routes.retain(|r| !gone.contains(r));
         changed = true;
+    }
+
+    // Routes the provider now advertises that the tunnel doesn't carry yet.
+    // New members get them; existing members' results stay as committed.
+    let added = advertised(&t.routes, &wanted);
+    if !added.is_empty() {
+        info!(tkey, routes = %list(&added), "provider advertised new routes for the shared tunnel");
+        let installed = install_tun_routes(&t.netns_path, added).await;
+        if !installed.is_empty() {
+            t.routes.extend(installed);
+            t.routes.sort();
+            changed = true;
+        }
     }
     if changed {
         let _ = inner.store.put_tunnel(&t);
@@ -577,5 +643,24 @@ mod tests {
         assert!(shared::displaced(prefix, None, inside).is_none());
         assert!(shared::displaced(prefix, Some(inside), inside).is_some());
         assert!(shared::displaced(prefix, None, "2001:db8:2::10".parse().unwrap()).is_some());
+    }
+
+    #[test]
+    fn advertised_routes() {
+        let n = |s: &str| s.parse::<Ipv6Net>().unwrap();
+        let (ff, fe) = (n("2001:db8:ff::/48"), n("2001:db8:fe::/48"));
+        // Nothing new.
+        assert!(advertised(&[ff], &[ff]).is_empty());
+        // Addition.
+        assert_eq!(advertised(&[ff], &[fe, ff]), vec![fe]);
+        // Replacement, once the withdrawn route is gone from the record.
+        assert_eq!(advertised(&[], &[fe]), vec![fe]);
+        // Re-advertisement of a route withdrawn earlier.
+        assert_eq!(advertised(&[fe], &[fe, ff]), vec![ff]);
+        // A broader route that now covers an installed one.
+        assert_eq!(
+            advertised(&[ff], &[n("2001:db8::/32")]),
+            vec![n("2001:db8::/32")]
+        );
     }
 }

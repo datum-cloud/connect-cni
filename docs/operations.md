@@ -125,6 +125,12 @@ restarting the daemon.
 **Reconnects.** The SDK reconnects on its own. HTTP/2 fallback is healthy.
 Neither changes the attachment.
 
+**New routes.** When the provider advertises a permitted route a shared
+tunnel doesn't carry yet, including one it withdrew earlier, the daemon
+installs it toward the tunnel. Members that join later list it in their
+results; existing members keep the results they were given. A route that
+fails to install is retried on the next reconcile.
+
 **Changed assignment.** When the provider moves the prefix, changes the
 client address or withdraws a route the attachment's result lists, the
 daemon removes the affected routes and marks the attachment
