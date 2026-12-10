@@ -1,5 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "automerge": true,
+  "platformAutomerge": false,
+  "automergeStrategy": "merge-commit",
   "extends": [
     "local>datum-cloud/.github:renovate-config",
     "helpers:pinGitHubActionDigests"
