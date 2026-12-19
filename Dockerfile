@@ -24,7 +24,7 @@ RUN target="$(uname -m)-unknown-linux-musl" \
  && install -D -m 0755 "target/$target/release/connect-cni" /out/connect-cni \
  && install -D -m 0755 "target/$target/release/connect-cnid" /out/connect-cnid
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 LABEL org.opencontainers.image.source="https://github.com/datum-cloud/connect-cni" \
       org.opencontainers.image.description="CNI plugin and node daemon that attach workloads to a Datum Galactic VPC" \
       org.opencontainers.image.licenses="Apache-2.0"
