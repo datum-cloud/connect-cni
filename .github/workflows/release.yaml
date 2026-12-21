@@ -60,7 +60,7 @@ jobs:
       - name: Read the pinned tool versions
         id: tools
         run: echo "list=$(task tools:list)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: ${{ steps.tools.outputs.list }}
       # The image ships NOTICE; it must match the dependencies it was built
