@@ -131,6 +131,7 @@ The daemon must see the same stable sandbox namespace path as the runtime.
 
 ## Development and operations
 
+- [Connect a Kubernetes cluster](docs/connect-a-cluster.md) is a step-by-step guide to joining a cluster to a Datum project network.
 - [Configuration](docs/configuration.md) covers profiles, CNI fields, and error codes.
 - [Architecture](docs/architecture.md) covers the source layout, network namespace ownership, and attachment lifecycle.
 - [Operations](docs/operations.md) covers credentials, state, diagnostics, upgrades, and removal.
