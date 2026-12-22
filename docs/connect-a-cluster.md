@@ -456,8 +456,15 @@ export TARGET=fd20:1:2::3:0:0
 kubectl -n "$APP_NAMESPACE" exec deploy/demo -- ping -6 -c 3 "$TARGET"
 ```
 
-It works in the other direction too. From a Datum workload, or a laptop that
-ran `datumctl connect join`, open `http://[POD_ADDRESS]:8080/`.
+It works in the other direction too. From a Datum workload, or a computer that
+ran `datumctl connect join`, use a pod's address from the list above. The `-g`
+lets curl accept the brackets, and the demo listens on port 8080:
+
+```sh
+curl -g "http://[POD_ADDRESS]:8080/"
+```
+
+It prints the pod's name.
 
 Private names under `datum.internal` resolve through the network's resolver.
 Its address is the `/128` in the profile's `routes.permitted`, `fd53::53`
@@ -468,6 +475,22 @@ here. Cluster DNS doesn't know about it, so ask it directly, or forward
 kubectl -n "$APP_NAMESPACE" exec deploy/demo -- \
   nslookup -type=aaaa INSTANCE.instances.datum.internal fd53::53
 ```
+
+### What Datum shows for your cluster
+
+Datum knows your nodes, not your pods. Each node appears as a Connector with a
+binding, and connect-cni hands out addresses from the node's /96 inside the
+cluster. So connected pods:
+
+- **aren't listed** by `datumctl network describe` or
+  `datumctl network interface list`, which show Datum's own instances. Use the
+  pod list at the start of this step instead.
+- **have no `datum.internal` names.** Those exist for Datum instances. Neither
+  pods nor Connectors get one, so a name like
+  `my-cluster-node-1.datum.internal` doesn't resolve.
+
+Reach pods by address. An address can change when its pod is recreated, so
+update any DNS record or hosts entry that you point at one.
 
 ## Limit who can connect
 
@@ -548,6 +571,7 @@ probably blocking UDP 443.
 | It worked, then every node failed | Compare the bindings' location in step 4 with the one you chose. If Datum now serves them from another location, repeat step 5, following **Change the profile**. |
 | Binding never becomes `True Authorized` | `datumctl describe connectnetworkbinding NAME --project "$PROJECT"` shows the reason. Check that the location's gateway placement is ready. |
 | Pod has no `net1` and no error | The pod's annotation is missing or misspelled, or Multus isn't running on the node. |
+| `Could not resolve host` for a pod or node name under `datum.internal` | Pods and Connectors have no names there. See [What Datum shows for your cluster](#what-datum-shows-for-your-cluster). |
 | Ping between two pods on one node fails, but works across nodes | `localForwarding` is `deny`. |
 
 ## Remove everything
