@@ -599,6 +599,8 @@ stay in your project.
 
 ## Learn more
 
+- [Example workloads](example.md) runs the repository's shared and dedicated
+  example profiles, with a provider and grants you supply.
 - [Configuration](configuration.md) lists every profile field and error code,
   and `mode: attachment`, which gives each pod its own tunnel.
 - [Operations](operations.md) covers node state, upgrades and recovery.

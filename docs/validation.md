@@ -18,7 +18,7 @@ to `target/evidence/prefix-routing-local.json`.
 ## Kubernetes smoke test
 
 Install the DaemonSet and the example workloads per the
-[quickstart](../README.md#install-on-kubernetes), with one eligible node in
+[example guide](example.md), with one eligible node in
 the disposable test cluster. Supply an IPv6 address reachable through the
 example profiles that answers ICMPv6. The test replaces that node's daemon
 pod and deletes the three example workload pods. It waits 35 seconds at
