@@ -4,6 +4,6 @@
 # outside this checkout needs at least the `rust-version` in Cargo.toml,
 # which `task msrv` checks.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
